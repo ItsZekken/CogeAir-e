@@ -1,5 +1,11 @@
 import { useState, useEffect, useMemo, useCallback } from 'react';
-import type { MeterReading, AppSettings, ProcessedReading, DailyDataPoint } from '../types';
+import type {
+  MeterReading,
+  MonthlyBill,
+  AppSettings,
+  ProcessedReading,
+  DailyDataPoint,
+} from '../types';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 import {
   processReadings,
@@ -7,41 +13,109 @@ import {
   calculateSummary,
   calculateWeekdayDistribution,
   getMonthName,
-  getBillingPeriodInfo,
+  getTodayLocalKey,
+  groupSeriesByPeriod,
+  calculateCycleProjection,
 } from '../utils/calculations';
-import type { PeriodSummary, WeekdayStats } from '../utils/calculations';
+import type { PeriodSummary, WeekdayStats, MonthBucket } from '../utils/calculations';
+import {
+  buildBillCycleRecords,
+  buildCostModel,
+  analyzeBillDrivers,
+  findPendingBillPeriod,
+} from '../utils/billingModel';
+import { generateFriendlyInsights } from '../utils/insights';
 import {
   dbGetAllReadings,
+  dbSaveReading,
+  dbDeleteReading,
   dbSaveAllReadings,
+  dbClearAllReadings,
+  dbGetAllBills,
+  dbSaveBill,
+  dbDeleteBill,
+  dbSaveAllBills,
+  dbClearAllBills,
   dbGetSettings,
   dbSaveSettings,
-  dbClearAllReadings,
 } from '../utils/db';
 import { exportToExcel, parseExcelFile, type ImportResult } from '../utils/excel';
 
 const STORAGE_KEY_READINGS = 'meter_readings_v1';
+const STORAGE_KEY_BILLS = 'meter_bills_v1';
 const STORAGE_KEY_SETTINGS = 'meter_settings_v1';
-const SEED_PURGED_FLAG = 'meter_seed_purged_v2';
+const MIGRATION_V2_FLAG = 'meter_v2_migrated';
 
-// Ensure previous seed records from older versions are purged clean
-try {
-  if (typeof window !== 'undefined' && !localStorage.getItem(SEED_PURGED_FLAG)) {
-    localStorage.removeItem(STORAGE_KEY_READINGS);
-    localStorage.setItem(SEED_PURGED_FLAG, 'true');
-    dbClearAllReadings().catch(console.error);
+function sanitizeReadings(raw: unknown): MeterReading[] {
+  if (!Array.isArray(raw)) return [];
+  const valid: MeterReading[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const rec = item as Partial<MeterReading>;
+    const numVal = typeof rec.value === 'number' ? rec.value : Number(rec.value);
+    if (typeof rec.date !== 'string' || !rec.date || isNaN(numVal) || numVal < 0) continue;
+    valid.push({
+      id: typeof rec.id === 'string' && rec.id ? rec.id : `rec-${rec.date}-${Math.round(numVal * 100)}`,
+      date: rec.date,
+      value: numVal,
+      time: typeof rec.time === 'string' && rec.time ? rec.time : undefined,
+      note: typeof rec.note === 'string' && rec.note ? rec.note : undefined,
+    });
   }
-} catch {}
+  return valid.sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function mergeReadingsNonDestructive(
+  primary: MeterReading[],
+  secondary: MeterReading[]
+): MeterReading[] {
+  const byDate = new Map<string, MeterReading>();
+  for (const r of secondary) byDate.set(r.date, r);
+  for (const r of primary) byDate.set(r.date, r);
+  return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
+}
+
+function safeWriteLocal(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch (e) {
+    console.error(`Failed to save ${key} to localStorage`, e);
+  }
+}
+
+export interface SaveBillInput {
+  id?: string;
+  periodKey: string;
+  totalAmount: number;
+  billedKwh?: number;
+  fixedCharges?: number;
+  paid?: boolean;
+  dueDate?: string;
+  note?: string;
+}
 
 export function useMeterData() {
   const [readings, setReadings] = useState<MeterReading[]>(() => {
     try {
       const saved = localStorage.getItem(STORAGE_KEY_READINGS);
       if (saved) {
-        const parsed = JSON.parse(saved);
-        if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+        return sanitizeReadings(JSON.parse(saved));
       }
     } catch (e) {
       console.error('Failed to load readings from localStorage', e);
+    }
+    return [];
+  });
+
+  const [bills, setBills] = useState<MonthlyBill[]>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY_BILLS);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
+    } catch (e) {
+      console.error('Failed to load bills from localStorage', e);
     }
     return [];
   });
@@ -60,32 +134,87 @@ export function useMeterData() {
 
   const [isDbLoaded, setIsDbLoaded] = useState(false);
 
-  // Initialize from IndexedDB on startup
+  // Initialize cleanly from IndexedDB v2 on startup
   useEffect(() => {
+    let active = true;
     async function loadFromDB() {
       try {
-        const [dbReadings, dbSettings] = await Promise.all([
+        const [dbReadings, dbBills, dbSettings] = await Promise.all([
           dbGetAllReadings(),
+          dbGetAllBills(),
           dbGetSettings(),
         ]);
 
-        if (dbReadings) {
-          setReadings(dbReadings);
+        if (!active) return;
+
+        const cleanDbReadings = sanitizeReadings(dbReadings);
+        let localReadings: MeterReading[] = [];
+        try {
+          const localSaved = localStorage.getItem(STORAGE_KEY_READINGS);
+          if (localSaved) localReadings = sanitizeReadings(JSON.parse(localSaved));
+        } catch {}
+
+        const alreadyMigrated = (() => {
+          try {
+            return Boolean(localStorage.getItem(MIGRATION_V2_FLAG));
+          } catch {
+            return true;
+          }
+        })();
+
+        if (!alreadyMigrated) {
+          // One-time v1 -> v2 safety union: never lose a reading from either store
+          const merged = mergeReadingsNonDestructive(cleanDbReadings, localReadings);
+          if (merged.length > 0) {
+            setReadings(merged);
+            safeWriteLocal(STORAGE_KEY_READINGS, merged);
+            if (merged.length !== cleanDbReadings.length) {
+              dbSaveAllReadings(merged).catch(console.error);
+            }
+          }
+          try {
+            localStorage.setItem(MIGRATION_V2_FLAG, 'true');
+          } catch {}
+        } else if (cleanDbReadings.length > 0) {
+          setReadings(cleanDbReadings);
+        } else if (localReadings.length > 0) {
+          // Recover from localStorage if IndexedDB was cleared by the OS/browser
+          setReadings(localReadings);
+          dbSaveAllReadings(localReadings).catch(console.error);
         }
+
+        if (dbBills.length > 0) {
+          setBills(dbBills);
+        } else {
+          try {
+            const localBills = localStorage.getItem(STORAGE_KEY_BILLS);
+            if (localBills) {
+              const parsed = JSON.parse(localBills);
+              if (Array.isArray(parsed) && parsed.length > 0) {
+                setBills(parsed);
+                dbSaveAllBills(parsed).catch(console.error);
+              }
+            }
+          } catch {}
+        }
+
         if (dbSettings) {
           setSettings(dbSettings);
         }
       } catch (err) {
-        console.warn('Could not initialize from IndexedDB, using fallback', err);
+        console.warn('Could not initialize from IndexedDB, using localStorage fallback', err);
       } finally {
-        setIsDbLoaded(true);
+        if (active) setIsDbLoaded(true);
       }
     }
 
     loadFromDB();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Persist readings to IndexedDB + localStorage
+  // Mirror state to localStorage for instant boot & fallback
   useEffect(() => {
     if (!isDbLoaded) return;
     try {
@@ -93,10 +222,17 @@ export function useMeterData() {
     } catch (e) {
       console.error('Failed to save readings to localStorage', e);
     }
-    dbSaveAllReadings(readings).catch(console.error);
   }, [readings, isDbLoaded]);
 
-  // Persist settings to IndexedDB + localStorage
+  useEffect(() => {
+    if (!isDbLoaded) return;
+    try {
+      localStorage.setItem(STORAGE_KEY_BILLS, JSON.stringify(bills));
+    } catch (e) {
+      console.error('Failed to save bills to localStorage', e);
+    }
+  }, [bills, isDbLoaded]);
+
   useEffect(() => {
     if (!isDbLoaded) return;
     try {
@@ -107,174 +243,215 @@ export function useMeterData() {
     dbSaveSettings(settings).catch(console.error);
   }, [settings, isDbLoaded]);
 
-  // Theme application
+  // Theme & Large Text application (including system preference live listener + theme-color meta)
   useEffect(() => {
     const root = document.documentElement;
-    if (settings.theme === 'dark') {
-      root.classList.add('dark');
-    } else if (settings.theme === 'light') {
-      root.classList.remove('dark');
-    } else {
-      // System
-      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
-      if (prefersDark) {
-        root.classList.add('dark');
-      } else {
-        root.classList.remove('dark');
-      }
-    }
-  }, [settings.theme]);
+    const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)');
 
-  // CRUD actions
-  const addReading = useCallback((data: { date: string; value: number; time?: string; note?: string }) => {
-    const newId = `rec-${data.date}-${Date.now()}`;
+    const applyTheme = () => {
+      const isDark =
+        settings.theme === 'dark' || (settings.theme === 'system' && mediaQuery.matches);
+      root.classList.toggle('dark', isDark);
+
+      const meta = document.querySelector('meta[name="theme-color"]');
+      if (meta) {
+        meta.setAttribute('content', isDark ? '#0b0f17' : '#f8fafc');
+      }
+    };
+
+    applyTheme();
+    root.classList.toggle('text-large', Boolean(settings.largeText));
+
+    if (settings.theme === 'system') {
+      mediaQuery.addEventListener('change', applyTheme);
+      return () => mediaQuery.removeEventListener('change', applyTheme);
+    }
+  }, [settings.theme, settings.largeText]);
+
+  // ==========================================
+  // CRUD ACTIONS — READINGS (Atomic IndexedDB + Immediate localStorage)
+  // ==========================================
+  const addReading = useCallback(
+    (data: { date: string; value: number; time?: string; note?: string }) => {
+      const newReading: MeterReading = {
+        id: `rec-${data.date}-${Date.now()}`,
+        ...data,
+      };
+      setReadings((prev) => {
+        const replaced = prev.filter((r) => r.date === data.date);
+        for (const old of replaced) {
+          dbDeleteReading(old.id).catch(console.error);
+        }
+        dbSaveReading(newReading).catch(console.error);
+        const filtered = prev.filter((r) => r.date !== data.date);
+        const next = [...filtered, newReading].sort((a, b) => a.date.localeCompare(b.date));
+        safeWriteLocal(STORAGE_KEY_READINGS, next);
+        return next;
+      });
+    },
+    []
+  );
+
+  const updateReading = useCallback((id: string, updated: Partial<MeterReading>) => {
     setReadings((prev) => {
-      const filtered = prev.filter((r) => r.date !== data.date);
-      return [...filtered, { id: newId, ...data }].sort((a, b) => a.date.localeCompare(b.date));
+      const next = prev
+        .map((r) => {
+          if (r.id !== id) return r;
+          const merged = { ...r, ...updated };
+          dbSaveReading(merged).catch(console.error);
+          return merged;
+        })
+        .sort((a, b) => a.date.localeCompare(b.date));
+      safeWriteLocal(STORAGE_KEY_READINGS, next);
+      return next;
     });
   }, []);
 
-  const updateReading = useCallback((id: string, updated: Partial<MeterReading>) => {
-    setReadings((prev) =>
-      prev
-        .map((r) => (r.id === id ? { ...r, ...updated } : r))
-        .sort((a, b) => a.date.localeCompare(b.date))
-    );
-  }, []);
-
   const deleteReading = useCallback((id: string) => {
-    setReadings((prev) => prev.filter((r) => r.id !== id));
+    dbDeleteReading(id).catch(console.error);
+    setReadings((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      safeWriteLocal(STORAGE_KEY_READINGS, next);
+      return next;
+    });
   }, []);
 
+  // ==========================================
+  // CRUD ACTIONS — MONTHLY BILLS
+  // ==========================================
+  const saveBill = useCallback((input: SaveBillInput) => {
+    const nowIso = new Date().toISOString();
+    setBills((prev) => {
+      const existing = prev.find(
+        (b) => (input.id && b.id === input.id) || b.periodKey === input.periodKey
+      );
+      const record: MonthlyBill = {
+        id: existing ? existing.id : `bill-${input.periodKey}-${Date.now()}`,
+        periodKey: input.periodKey,
+        totalAmount: Math.round(input.totalAmount),
+        billedKwh: input.billedKwh && input.billedKwh > 0 ? Number(input.billedKwh.toFixed(2)) : undefined,
+        fixedCharges:
+          input.fixedCharges && input.fixedCharges > 0 ? Math.round(input.fixedCharges) : undefined,
+        paid: input.paid ?? existing?.paid ?? false,
+        dueDate: input.dueDate || undefined,
+        note: input.note?.trim() || undefined,
+        createdAt: existing ? existing.createdAt : nowIso,
+        updatedAt: nowIso,
+      };
+
+      const toRemove = prev.filter((b) => b.id !== record.id && b.periodKey === record.periodKey);
+      for (const old of toRemove) {
+        dbDeleteBill(old.id).catch(console.error);
+      }
+
+      dbSaveBill(record).catch(console.error);
+
+      const filtered = prev.filter((b) => b.id !== record.id && b.periodKey !== record.periodKey);
+      const next = [...filtered, record].sort((a, b) => b.periodKey.localeCompare(a.periodKey));
+      safeWriteLocal(STORAGE_KEY_BILLS, next);
+      return next;
+    });
+  }, []);
+
+  const deleteBill = useCallback((id: string) => {
+    dbDeleteBill(id).catch(console.error);
+    setBills((prev) => {
+      const next = prev.filter((b) => b.id !== id);
+      safeWriteLocal(STORAGE_KEY_BILLS, next);
+      return next;
+    });
+  }, []);
+
+  const toggleBillPaid = useCallback((id: string) => {
+    const nowIso = new Date().toISOString();
+    setBills((prev) => {
+      const next = prev.map((b) => {
+        if (b.id !== id) return b;
+        const updated = { ...b, paid: !b.paid, updatedAt: nowIso };
+        dbSaveBill(updated).catch(console.error);
+        return updated;
+      });
+      safeWriteLocal(STORAGE_KEY_BILLS, next);
+      return next;
+    });
+  }, []);
+
+  // ==========================================
+  // SETTINGS & RESET
+  // ==========================================
   const updateSettings = useCallback((newPartial: Partial<AppSettings>) => {
-    setSettings((prev) => ({ ...prev, ...newPartial }));
+    setSettings((prev) => {
+      const next = { ...prev, ...newPartial };
+      safeWriteLocal(STORAGE_KEY_SETTINGS, next);
+      dbSaveSettings(next).catch(console.error);
+      return next;
+    });
   }, []);
 
   const resetToDefault = useCallback(() => {
     setReadings([]);
+    setBills([]);
     setSettings(DEFAULT_SETTINGS);
     dbClearAllReadings().catch(console.error);
+    dbClearAllBills().catch(console.error);
+    dbSaveSettings(DEFAULT_SETTINGS).catch(console.error);
     try {
       localStorage.removeItem(STORAGE_KEY_READINGS);
+      localStorage.removeItem(STORAGE_KEY_BILLS);
+      localStorage.removeItem(STORAGE_KEY_SETTINGS);
     } catch {}
   }, []);
 
-  // Export JSON (for full restore)
-  const exportToJson = useCallback(() => {
-    const backupPayload = {
-      app: 'seguimiento-luz',
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      settings,
-      readings,
-    };
-    const dataStr = 'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(backupPayload, null, 2));
-    const downloadAnchor = document.createElement('a');
-    downloadAnchor.setAttribute('href', dataStr);
-    downloadAnchor.setAttribute('download', `respaldo-luz-${new Date().toISOString().slice(0, 10)}.json`);
-    document.body.appendChild(downloadAnchor);
-    downloadAnchor.click();
-    downloadAnchor.remove();
-  }, [readings, settings]);
-
-  // Import JSON
-  const importFromJson = useCallback((jsonString: string) => {
-    try {
-      const parsed = JSON.parse(jsonString);
-      let incomingReadings: MeterReading[] = [];
-
-      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0].value === 'number') {
-        incomingReadings = parsed;
-      } else if (parsed && Array.isArray(parsed.readings)) {
-        incomingReadings = parsed.readings;
-        if (parsed.settings) {
-          setSettings((prev) => ({ ...prev, ...parsed.settings }));
-        }
-      }
-
-      if (incomingReadings.length > 0) {
-        setReadings(incomingReadings.sort((a, b) => a.date.localeCompare(b.date)));
-        return true;
-      }
-    } catch (e) {
-      console.error('Import JSON failed', e);
-    }
-    return false;
-  }, []);
-
-  // Processed readings
+  // ==========================================
+  // DERIVED ANALYTICS & CALIBRATED MODEL
+  // ==========================================
   const processedReadings: ProcessedReading[] = useMemo(() => {
     return processReadings(readings);
   }, [readings]);
 
-  // Export to Excel (.xlsx)
-  const exportToExcelFile = useCallback(() => {
-    exportToExcel(processedReadings, settings);
-  }, [processedReadings, settings]);
-
-  // Import from Excel / CSV intelligently
-  const importFromExcelFile = useCallback(async (file: File): Promise<ImportResult> => {
-    const result = await parseExcelFile(file);
-    if (result.success && result.imported.length > 0) {
-      // Merge with existing or replace duplicates by date
-      setReadings((prev) => {
-        const map = new Map<string, MeterReading>();
-        // Add current
-        for (const item of prev) map.set(item.date, item);
-        // Overwrite / add imported
-        for (const item of result.imported) map.set(item.date, item);
-        return Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
-      });
-    }
-    return result;
-  }, []);
-
-  // Daily series (for charts)
+  // Display series respects user toggle for skipped days
   const dailySeries: DailyDataPoint[] = useMemo(() => {
     return generateDailySeries(processedReadings, settings.interpolateSkippedDays);
   }, [processedReadings, settings.interpolateSkippedDays]);
 
-  // Overall summary
-  const totalSummary: PeriodSummary = useMemo(() => {
-    return calculateSummary(dailySeries);
-  }, [dailySeries]);
+  // Canonical interpolated series guarantees accurate cycle math & day counts
+  const canonicalDailySeries: DailyDataPoint[] = useMemo(() => {
+    return generateDailySeries(processedReadings, true);
+  }, [processedReadings]);
 
-  // Most recent reading & delta
+  const totalSummary: PeriodSummary = useMemo(() => {
+    return calculateSummary(canonicalDailySeries);
+  }, [canonicalDailySeries]);
+
   const latestProcessed = useMemo(() => {
     if (processedReadings.length === 0) return null;
     return processedReadings[processedReadings.length - 1];
   }, [processedReadings]);
 
-  // Dynamic grouping by billing cycle / month (descending: newest first)
-  const availableMonths = useMemo(() => {
-    const map = new Map<string, DailyDataPoint[]>();
-    for (const p of dailySeries) {
-      const periodInfo = getBillingPeriodInfo(p.date, settings.billingCutoffDay);
-      const mKey = periodInfo.key;
-      if (!map.has(mKey)) map.set(mKey, []);
-      map.get(mKey)!.push(p);
-    }
-    const keys = Array.from(map.keys()).sort((a, b) => b.localeCompare(a));
-    return keys.map((key) => {
-      const points = map.get(key)!;
-      const sampleDate = points[points.length - 1].date;
-      const periodInfo = getBillingPeriodInfo(sampleDate, settings.billingCutoffDay);
-      return {
-        key,
-        name: periodInfo.name,
-        label: periodInfo.label,
-        summary: calculateSummary(points),
-        points,
-        periodInfo,
-      };
-    });
-  }, [dailySeries, settings.billingCutoffDay]);
+  // Canonical buckets (accurate day count & totals for projections and bill calibration)
+  const canonicalMonths: MonthBucket[] = useMemo(() => {
+    return groupSeriesByPeriod(canonicalDailySeries, settings.billingCutoffDay);
+  }, [canonicalDailySeries, settings.billingCutoffDay]);
 
-  // Active month (most recent in data, or current calendar month if no data yet)
+  // Chart buckets (respects visual interpolation preference while attaching accurate summary)
+  const availableMonths: MonthBucket[] = useMemo(() => {
+    const displayBuckets = groupSeriesByPeriod(dailySeries, settings.billingCutoffDay);
+    const canonMap = new Map(canonicalMonths.map((m) => [m.key, m]));
+    return displayBuckets.map((bucket) => {
+      const canon = canonMap.get(bucket.key);
+      return canon
+        ? {
+            ...bucket,
+            summary: canon.summary,
+          }
+        : bucket;
+    });
+  }, [dailySeries, canonicalMonths, settings.billingCutoffDay]);
+
   const activeMonthData = useMemo(() => {
-    if (availableMonths.length === 0) return null;
-    return availableMonths[0];
-  }, [availableMonths]);
+    if (canonicalMonths.length === 0) return null;
+    return canonicalMonths[0];
+  }, [canonicalMonths]);
 
   const activeMonthSummary: PeriodSummary = useMemo(() => {
     return activeMonthData ? activeMonthData.summary : calculateSummary([]);
@@ -282,139 +459,166 @@ export function useMeterData() {
 
   const activeMonthName = useMemo(() => {
     if (activeMonthData) return activeMonthData.name;
-    const now = new Date();
-    const currentCalMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-    return getMonthName(currentCalMonth);
+    const today = getTodayLocalKey();
+    return getMonthName(today.slice(0, 7));
   }, [activeMonthData]);
 
-  // Backward compatible summaries for October & September
-  const octoberSummary: PeriodSummary = useMemo(() => {
-    const oct = availableMonths.find((m) => m.key === '2026-10');
-    return oct ? oct.summary : activeMonthSummary;
-  }, [availableMonths, activeMonthSummary]);
+  // Monthly Bills + Calibrated Cost Model
+  const billRecords = useMemo(() => {
+    return buildBillCycleRecords(bills, canonicalMonths, settings);
+  }, [bills, canonicalMonths, settings]);
 
-  const septemberSummary: PeriodSummary = useMemo(() => {
-    const sep = availableMonths.find((m) => m.key === '2026-09');
-    if (sep) return sep.summary;
-    if (availableMonths.length >= 2) return availableMonths[1].summary;
-    return calculateSummary([]);
-  }, [availableMonths]);
+  const costModel = useMemo(() => {
+    return buildCostModel(billRecords, settings);
+  }, [billRecords, settings]);
 
-  // Month Projection for active period
+  const billDrivers = useMemo(() => {
+    return analyzeBillDrivers(billRecords, settings.currency);
+  }, [billRecords, settings.currency]);
+
+  const pendingBillPeriod = useMemo(() => {
+    return findPendingBillPeriod(
+      canonicalMonths,
+      bills,
+      getTodayLocalKey(),
+      settings.billingCutoffDay
+    );
+  }, [canonicalMonths, bills, settings.billingCutoffDay]);
+
+  // Active cycle projection powered by calibrated cost model
   const currentProjection = useMemo(() => {
-    if (!activeMonthData || activeMonthData.points.length === 0) return null;
+    return calculateCycleProjection(activeMonthData, settings, costModel);
+  }, [activeMonthData, settings, costModel]);
 
-    const latestPoint = activeMonthData.points[activeMonthData.points.length - 1];
-    const periodInfo = activeMonthData.periodInfo || getBillingPeriodInfo(latestPoint.date, settings.billingCutoffDay);
-    const daysTotal = periodInfo.totalDays;
+  const weekdayStats: WeekdayStats[] = useMemo(() => {
+    return calculateWeekdayDistribution(canonicalDailySeries);
+  }, [canonicalDailySeries]);
 
-    // Determine days elapsed from cycle startDate to latest point in this cycle
-    const latestDate = latestPoint.date;
-    const [ly, lm, ld] = latestDate.split('-').map(Number);
-    const [sy, sm, sd] = periodInfo.startDate.split('-').map(Number);
-    const latestD = new Date(ly, lm - 1, ld);
-    const startD = new Date(sy, sm - 1, sd);
-    const diffTime = latestD.getTime() - startD.getTime();
-    const daysElapsedFromStart = Math.max(1, Math.round(diffTime / (1000 * 60 * 60 * 24)) + 1);
+  const insights = useMemo(() => {
+    return generateFriendlyInsights({
+      dailySeries: canonicalDailySeries,
+      weekdayStats,
+      projection: currentProjection,
+      billRecords,
+      billDrivers,
+      settings,
+    });
+  }, [canonicalDailySeries, weekdayStats, currentProjection, billRecords, billDrivers, settings]);
 
-    const daysElapsed = Math.min(daysTotal, Math.max(activeMonthData.points.length, daysElapsedFromStart));
-    const currentKwh = activeMonthData.summary.totalKwh;
-    const dailyAvg = daysElapsed > 0 ? currentKwh / daysElapsed : 0;
-    const daysRemaining = Math.max(0, daysTotal - daysElapsed);
-    const projectedTotal = currentKwh + dailyAvg * daysRemaining;
-    const projectedCost = projectedTotal * settings.tariffPerKwh;
-    const currentCost = currentKwh * settings.tariffPerKwh;
+  // ==========================================
+  // IMPORT / EXPORT (JSON v2 & Excel 2 sheets)
+  // ==========================================
+  const exportToJson = useCallback(() => {
+    const backupPayload = {
+      app: 'seguimiento-luz',
+      version: 2,
+      exportedAt: new Date().toISOString(),
+      settings,
+      readings,
+      bills,
+    };
+    const dataStr =
+      'data:text/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(backupPayload, null, 2));
+    const downloadAnchor = document.createElement('a');
+    downloadAnchor.setAttribute('href', dataStr);
+    downloadAnchor.setAttribute('download', `respaldo-luz-${getTodayLocalKey()}.json`);
+    document.body.appendChild(downloadAnchor);
+    downloadAnchor.click();
+    downloadAnchor.remove();
+  }, [readings, bills, settings]);
 
-    const monthlyTarget = settings.monthlyTargetKwh;
-    const nature = settings.targetNature;
+  const importFromJson = useCallback((jsonString: string) => {
+    try {
+      const parsed = JSON.parse(jsonString);
+      let incomingReadings: MeterReading[] | null = null;
+      let incomingBills: MonthlyBill[] | null = null;
 
-    let targetDiff = 0;
-    let targetPercent = 0;
-    let remainingBudgetKwh = 0;
-    let recommendedDailyAllowance = 0;
-    let status: 'onTrack' | 'warning' | 'critical' = 'onTrack';
-
-    if (monthlyTarget && monthlyTarget > 0) {
-      targetDiff = Number((projectedTotal - monthlyTarget).toFixed(2));
-      targetPercent = Math.min(200, Math.round((currentKwh / monthlyTarget) * 100));
-      remainingBudgetKwh = Number((monthlyTarget - currentKwh).toFixed(2));
-      recommendedDailyAllowance =
-        daysRemaining > 0 && remainingBudgetKwh > 0
-          ? Number((remainingBudgetKwh / daysRemaining).toFixed(2))
-          : 0;
-
-      if (nature === 'ceiling') {
-        if (projectedTotal <= monthlyTarget) {
-          status = 'onTrack';
-        } else if (projectedTotal <= monthlyTarget * 1.05) {
-          status = 'warning';
-        } else {
-          status = 'critical';
+      if (Array.isArray(parsed) && parsed.length > 0 && typeof parsed[0].value === 'number') {
+        incomingReadings = parsed;
+      } else if (parsed && typeof parsed === 'object') {
+        if (Array.isArray(parsed.readings)) {
+          incomingReadings = parsed.readings;
         }
-      } else if (nature === 'floor') {
-        if (projectedTotal >= monthlyTarget) {
-          status = 'onTrack';
-        } else if (projectedTotal >= monthlyTarget * 0.95) {
-          status = 'warning';
-        } else {
-          status = 'critical';
+        if (Array.isArray(parsed.bills)) {
+          incomingBills = parsed.bills;
         }
-      } else {
-        const absDiff = Math.abs(targetDiff);
-        if (absDiff <= monthlyTarget * 0.03) {
-          status = 'onTrack';
-        } else if (absDiff <= monthlyTarget * 0.08) {
-          status = 'warning';
-        } else {
-          status = 'critical';
+        if (parsed.settings && typeof parsed.settings === 'object') {
+          setSettings((prev) => ({ ...prev, ...parsed.settings }));
         }
       }
+
+      let importedSomething = false;
+      if (incomingReadings && incomingReadings.length > 0) {
+        const sorted = sanitizeReadings(incomingReadings);
+        if (sorted.length > 0) {
+          setReadings(sorted);
+          safeWriteLocal(STORAGE_KEY_READINGS, sorted);
+          dbSaveAllReadings(sorted).catch(console.error);
+          importedSomething = true;
+        }
+      }
+      if (incomingBills && incomingBills.length > 0) {
+        const sortedBills = [...incomingBills].sort((a, b) =>
+          b.periodKey.localeCompare(a.periodKey)
+        );
+        setBills(sortedBills);
+        safeWriteLocal(STORAGE_KEY_BILLS, sortedBills);
+        dbSaveAllBills(sortedBills).catch(console.error);
+        importedSomething = true;
+      }
+
+      return importedSomething;
+    } catch (e) {
+      console.error('Import JSON failed', e);
+      return false;
     }
+  }, []);
 
-    return {
-      monthKey: activeMonthData.key,
-      monthName: activeMonthData.name,
-      daysElapsed,
-      daysTotal,
-      daysRemaining,
-      currentKwh: Number(currentKwh.toFixed(2)),
-      dailyAvg: Number(dailyAvg.toFixed(2)),
-      projectedTotal: Number(projectedTotal.toFixed(2)),
-      currentCost: Math.round(currentCost),
-      projectedCost: Math.round(projectedCost),
-      monthlyTarget,
-      targetNature: nature,
-      targetDiff,
-      targetPercent,
-      remainingBudgetKwh,
-      recommendedDailyAllowance,
-      status,
-    };
-  }, [activeMonthData, settings.tariffPerKwh, settings.monthlyTargetKwh, settings.targetNature, settings.billingCutoffDay]);
+  const exportToExcelFile = useCallback(() => {
+    exportToExcel(processedReadings, settings, billRecords, costModel.effectiveRate);
+  }, [processedReadings, settings, billRecords, costModel.effectiveRate]);
 
-  // Weekday distribution
-  const weekdayStats: WeekdayStats[] = useMemo(() => {
-    return calculateWeekdayDistribution(dailySeries);
-  }, [dailySeries]);
+  const importFromExcelFile = useCallback(async (file: File): Promise<ImportResult> => {
+    const result = await parseExcelFile(file);
+    if (result.success && result.imported.length > 0) {
+      setReadings((prev) => {
+        const map = new Map<string, MeterReading>();
+        for (const item of prev) map.set(item.date, item);
+        for (const item of result.imported) map.set(item.date, item);
+        const merged = Array.from(map.values()).sort((a, b) => a.date.localeCompare(b.date));
+        safeWriteLocal(STORAGE_KEY_READINGS, merged);
+        dbSaveAllReadings(merged).catch(console.error);
+        return merged;
+      });
+    }
+    return result;
+  }, []);
 
   return {
     readings,
+    bills,
     settings,
     processedReadings,
     dailySeries,
     latestProcessed,
     availableMonths,
+    canonicalMonths,
     activeMonthName,
     activeMonthSummary,
     currentProjection,
-    octoberProjection: currentProjection,
     totalSummary,
-    octoberSummary,
-    septemberSummary,
     weekdayStats,
+    billRecords,
+    costModel,
+    billDrivers,
+    pendingBillPeriod,
+    insights,
     addReading,
     updateReading,
     deleteReading,
+    saveBill,
+    deleteBill,
+    toggleBillPaid,
     updateSettings,
     resetToDefault,
     exportToJson,

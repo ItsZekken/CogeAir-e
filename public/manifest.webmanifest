@@ -1,7 +1,7 @@
 {
   "name": "Coge Air-e | Control de Consumo",
   "short_name": "Coge Air-e",
-  "description": "Lleva la cuenta clarita de tu medidor de luz antes de que el recibo te coja fuera de base",
+  "description": "Lleva la cuenta clarita de tu medidor de luz y tus recibos mensuales",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
@@ -11,16 +11,22 @@
   "categories": ["utilities", "productivity"],
   "icons": [
     {
-      "src": "/icon.svg",
-      "sizes": "192x192 512x512",
-      "type": "image/svg+xml",
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
       "purpose": "any"
     },
     {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
       "src": "/icon.svg",
-      "sizes": "192x192 512x512",
+      "sizes": "any",
       "type": "image/svg+xml",
-      "purpose": "maskable"
+      "purpose": "any"
     }
   ]
 }

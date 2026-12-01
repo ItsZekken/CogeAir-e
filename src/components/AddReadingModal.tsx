@@ -1,6 +1,12 @@
-import { useState, useEffect } from 'react';
-import { X, Check, Zap, Clock, Calendar } from 'lucide-react';
+import { useState } from 'react';
+import { X, Check, Zap, Clock, Calendar, AlertTriangle } from 'lucide-react';
 import type { MeterReading, ProcessedReading, AppSettings } from '../types';
+import {
+  formatCurrency,
+  getTodayLocalKey,
+  getYesterdayLocalKey,
+  parseDate,
+} from '../utils/calculations';
 
 interface AddReadingModalProps {
   isOpen: boolean;
@@ -8,7 +14,21 @@ interface AddReadingModalProps {
   onSave: (data: { date: string; value: number; time?: string; note?: string }) => void;
   initialReading?: MeterReading | null;
   latestProcessed: ProcessedReading | null;
+  typicalDailyAvg?: number;
+  effectiveRate: number;
   settings: AppSettings;
+}
+
+const QUICK_NOTES = [
+  'Aire prendido',
+  'Lavadora',
+  'Visitas en casa',
+  'Fuera de casa',
+];
+
+function getCurrentTimeStr(): string {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
 }
 
 export const AddReadingModal: React.FC<AddReadingModalProps> = ({
@@ -17,87 +37,87 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
   onSave,
   initialReading,
   latestProcessed,
+  typicalDailyAvg = 0,
+  effectiveRate,
   settings,
 }) => {
-  const [date, setDate] = useState('');
-  const [time, setTime] = useState('');
-  const [valueStr, setValueStr] = useState('');
-  const [note, setNote] = useState('');
+  const todayKey = getTodayLocalKey();
+  const yesterdayKey = getYesterdayLocalKey();
+
+  const [date, setDate] = useState(() => initialReading?.date || todayKey);
+  const [time, setTime] = useState(() =>
+    initialReading ? initialReading.time || '' : getCurrentTimeStr()
+  );
+  const [valueStr, setValueStr] = useState(() =>
+    initialReading ? initialReading.value.toString() : ''
+  );
+  const [note, setNote] = useState(() => initialReading?.note || '');
   const [error, setError] = useState<string | null>(null);
-
-  // Initialize form when opened
-  useEffect(() => {
-    if (!isOpen) return;
-
-    if (initialReading) {
-      // Edit mode
-      setDate(initialReading.date);
-      setTime(initialReading.time || '');
-      setValueStr(initialReading.value.toString());
-      setNote(initialReading.note || '');
-    } else {
-      // Create mode: Next sequential date or today
-      if (latestProcessed) {
-        const lastD = new Date(latestProcessed.date + 'T00:00:00');
-        lastD.setDate(lastD.getDate() + 1);
-        const y = lastD.getFullYear();
-        const m = String(lastD.getMonth() + 1).padStart(2, '0');
-        const d = String(lastD.getDate()).padStart(2, '0');
-        setDate(`${y}-${m}-${d}`);
-      } else {
-        setDate(new Date().toISOString().slice(0, 10));
-      }
-
-      // Current time HH:mm
-      const now = new Date();
-      const hh = String(now.getHours()).padStart(2, '0');
-      const mm = String(now.getMinutes()).padStart(2, '0');
-      setTime(`${hh}:${mm}`);
-
-      setValueStr('');
-      setNote('');
-    }
-    setError(null);
-  }, [isOpen, initialReading, latestProcessed]);
+  const [confirmingAnomaly, setConfirmingAnomaly] = useState(false);
 
   if (!isOpen) return null;
 
-  const numValue = parseFloat(valueStr);
+  const numValue = parseFloat(valueStr.replace(',', '.'));
   const isValidNum = !isNaN(numValue) && numValue > 0;
 
-  // Real-time delta comparison
   let deltaPreview: number | null = null;
+  let daysGap = 1;
+  let dailyPreview: number | null = null;
   let estimatedCost: number | null = null;
 
-  if (isValidNum && latestProcessed && !initialReading) {
+  if (isValidNum && latestProcessed && !initialReading && date >= latestProcessed.date) {
     deltaPreview = Number((numValue - latestProcessed.value).toFixed(2));
-    estimatedCost = Math.round(deltaPreview * settings.tariffPerKwh);
+    if (date > latestProcessed.date) {
+      const diffMs = parseDate(date).getTime() - parseDate(latestProcessed.date).getTime();
+      daysGap = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)));
+    }
+    dailyPreview = Number((deltaPreview / daysGap).toFixed(2));
+    estimatedCost = Math.round(deltaPreview * effectiveRate);
   }
+
+  // Typo guardrail: unusually large daily jump (e.g., accidental extra digit)
+  const anomalyThreshold = Math.max(25, (typicalDailyAvg || settings.dailyTargetKwh || 5) * 4);
+  const looksLikeTypo =
+    dailyPreview !== null && deltaPreview !== null && deltaPreview > 0 && dailyPreview > anomalyThreshold;
 
   const handleAdjustValue = (amount: number) => {
     const base = isValidNum ? numValue : latestProcessed ? latestProcessed.value : 0;
     const newVal = Math.max(0, Number((base + amount).toFixed(2)));
     setValueStr(newVal.toString());
+    setConfirmingAnomaly(false);
+    setError(null);
   };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!date) {
-      setError('Selecciona una fecha');
+      setError('Elige una fecha');
       return;
     }
     if (!isValidNum) {
-      setError('Ingresa una lectura válida en kWh');
+      setError('Escribe el número que marca el medidor');
       return;
     }
-    if (latestProcessed && !initialReading && date >= latestProcessed.date && numValue < latestProcessed.value) {
-      setError(`La lectura (${numValue}) es menor que la anterior (${latestProcessed.value})`);
+    if (
+      latestProcessed &&
+      !initialReading &&
+      date >= latestProcessed.date &&
+      numValue < latestProcessed.value
+    ) {
+      setError(
+        `El número (${numValue}) es menor que tu última lectura (${latestProcessed.value}). Revisa si faltó un dígito.`
+      );
+      return;
+    }
+
+    if (looksLikeTypo && !confirmingAnomaly) {
+      setConfirmingAnomaly(true);
       return;
     }
 
     onSave({
       date,
-      value: numValue,
+      value: Number(numValue.toFixed(2)),
       time: time.trim() || undefined,
       note: note.trim() || undefined,
     });
@@ -105,22 +125,36 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-950/60 backdrop-blur-sm transition-opacity">
-      <div className="w-full max-w-md bg-white dark:bg-slate-900 border-t sm:border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl p-6 sm:p-7 overflow-hidden animate-in fade-in slide-in-from-bottom duration-200">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center p-0 sm:p-4 bg-slate-950/65 backdrop-blur-sm transition-opacity"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div className="w-full max-w-md max-h-[92vh] overflow-y-auto bg-white dark:bg-slate-900 border-t sm:border border-slate-200 dark:border-slate-800 rounded-t-3xl sm:rounded-3xl shadow-2xl p-6 sm:p-7">
         {/* Header */}
         <div className="flex items-center justify-between mb-5">
-          <div className="flex items-center gap-2.5">
-            <div className="w-9 h-9 rounded-2xl bg-sky-500/10 dark:bg-sky-500/20 text-sky-600 dark:text-sky-400 flex items-center justify-center">
-              <Zap size={18} strokeWidth={2.4} />
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 flex items-center justify-center">
+              <Zap size={20} strokeWidth={2.4} />
             </div>
-            <span className="text-base font-bold text-slate-900 dark:text-slate-100">
-              {initialReading ? 'Editar Lectura' : 'Nueva Lectura'}
-            </span>
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 leading-tight">
+                {initialReading ? 'Editar Lectura' : 'Anotar Lectura'}
+              </h2>
+              {latestProcessed && !initialReading && (
+                <p className="text-xs text-slate-500 dark:text-slate-400">
+                  Última lectura: <strong>{latestProcessed.value.toFixed(2)} kWh</strong>
+                </p>
+              )}
+            </div>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="p-2 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+            aria-label="Cerrar"
+            className="p-2.5 rounded-xl text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
           >
             <X size={20} />
           </button>
@@ -128,18 +162,22 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
 
         <form onSubmit={handleSubmit} className="space-y-4">
           {/* Main Numeric Input */}
-          <div className="bg-slate-50 dark:bg-slate-800/60 rounded-3xl p-4 border border-slate-200/80 dark:border-slate-700/60 text-center">
-            <label className="block text-xs font-semibold text-slate-400 uppercase tracking-wider mb-2">
-              Lectura del Contador
+          <div className="bg-slate-50 dark:bg-slate-800/60 rounded-3xl p-5 border border-slate-200/80 dark:border-slate-700/60 text-center">
+            <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider mb-2">
+              ¿Qué marca el contador?
             </label>
 
             <div className="flex items-center justify-center gap-2">
               <input
-                type="number"
-                step="0.01"
-                placeholder={latestProcessed ? (latestProcessed.value + 4.5).toFixed(2) : '0.00'}
+                type="text"
+                inputMode="decimal"
+                placeholder={latestProcessed ? (latestProcessed.value + 4.5).toFixed(1) : '0.00'}
                 value={valueStr}
-                onChange={(e) => setValueStr(e.target.value)}
+                onChange={(e) => {
+                  setValueStr(e.target.value);
+                  setConfirmingAnomaly(false);
+                  setError(null);
+                }}
                 autoFocus
                 className="w-full text-center text-3xl sm:text-4xl font-extrabold tracking-tight bg-transparent text-slate-900 dark:text-slate-50 focus:outline-none"
               />
@@ -148,88 +186,150 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
 
             {/* Quick Adjust Steppers */}
             <div className="flex items-center justify-center gap-2 mt-4 pt-3 border-t border-slate-200/60 dark:border-slate-700/40">
-              <button
-                type="button"
-                onClick={() => handleAdjustValue(0.1)}
-                className="px-2.5 py-1 text-xs font-semibold rounded-xl bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-300 transition-colors"
-              >
-                +0.1
-              </button>
-              <button
-                type="button"
-                onClick={() => handleAdjustValue(1.0)}
-                className="px-2.5 py-1 text-xs font-semibold rounded-xl bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-300 transition-colors"
-              >
-                +1.0
-              </button>
-              <button
-                type="button"
-                onClick={() => handleAdjustValue(5.0)}
-                className="px-2.5 py-1 text-xs font-semibold rounded-xl bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-300 transition-colors"
-              >
-                +5.0
-              </button>
+              {[0.5, 1, 5].map((step) => (
+                <button
+                  key={step}
+                  type="button"
+                  onClick={() => handleAdjustValue(step)}
+                  className="px-3.5 py-2 text-xs font-bold rounded-xl bg-slate-200/80 dark:bg-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-300 dark:hover:bg-slate-600 transition-colors"
+                >
+                  +{step}
+                </button>
+              ))}
             </div>
 
             {/* Live Delta Preview */}
-            {deltaPreview !== null && (
-              <div className="mt-3 text-xs flex items-center justify-center gap-3 text-slate-500 dark:text-slate-400">
+            {deltaPreview !== null && deltaPreview >= 0 && (
+              <div className="mt-3 text-xs sm:text-sm flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-slate-500 dark:text-slate-400">
                 <span>
-                  Consumo:{' '}
-                  <strong className={deltaPreview > settings.dailyTargetKwh ? 'text-amber-500' : 'text-emerald-500'}>
+                  {daysGap > 1 ? `En ${daysGap} días: ` : 'Consumo: '}
+                  <strong
+                    className={
+                      (dailyPreview || 0) > settings.dailyTargetKwh
+                        ? 'text-amber-500'
+                        : 'text-emerald-500'
+                    }
+                  >
                     +{deltaPreview.toFixed(2)} kWh
                   </strong>
+                  {daysGap > 1 && dailyPreview !== null && (
+                    <span className="text-slate-400"> ({dailyPreview.toFixed(1)}/día)</span>
+                  )}
                 </span>
                 {estimatedCost !== null && estimatedCost > 0 && (
                   <span>
-                    • Est: <strong>{settings.currency} {estimatedCost.toLocaleString()}</strong>
+                    • Est.{' '}
+                    <strong className="text-slate-800 dark:text-slate-200">
+                      {formatCurrency(estimatedCost, settings.currency)}
+                    </strong>
                   </span>
                 )}
               </div>
             )}
           </div>
 
-          {/* Date & Time Row */}
-          <div className="grid grid-cols-2 gap-3">
-            <div>
-              <label className="block text-xs font-semibold text-slate-400 mb-1">
-                Fecha
-              </label>
-              <div className="flex items-center bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-3 py-2.5">
-                <Calendar size={16} className="text-slate-400 mr-2 shrink-0" />
-                <input
-                  type="date"
-                  value={date}
-                  onChange={(e) => setDate(e.target.value)}
-                  className="w-full bg-transparent text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none"
-                />
+          {/* Typo Guardrail Warning */}
+          {confirmingAnomaly && deltaPreview !== null && (
+            <div className="p-4 rounded-2xl bg-amber-500/15 border border-amber-500/40 text-amber-800 dark:text-amber-200 text-xs sm:text-sm space-y-2">
+              <div className="flex items-center gap-2 font-bold">
+                <AlertTriangle size={18} className="text-amber-500 shrink-0" />
+                <span>¿Segura de ese número?</span>
               </div>
+              <p className="leading-relaxed">
+                Eso daría <strong>+{deltaPreview.toFixed(1)} kWh</strong> ({dailyPreview?.toFixed(1)} kWh/día), que es mucho más alto de lo normal. Revisa si sobró un dígito o toca abajo para guardar así.
+              </p>
             </div>
+          )}
 
-            <div>
-              <label className="block text-xs font-semibold text-slate-400 mb-1">
-                Horario (opcional)
-              </label>
-              <div className="flex items-center bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-3 py-2.5">
-                <Clock size={16} className="text-slate-400 mr-2 shrink-0" />
-                <input
-                  type="time"
-                  value={time}
-                  onChange={(e) => setTime(e.target.value)}
-                  className="w-full bg-transparent text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none"
-                />
+          {/* Quick Date Chips (Hoy / Ayer) + Date & Time */}
+          <div className="space-y-2.5">
+            {!initialReading && (
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setDate(todayKey)}
+                  className={`flex-1 py-2 rounded-xl text-xs font-bold border transition-all ${
+                    date === todayKey
+                      ? 'bg-sky-500/15 border-sky-500 text-sky-600 dark:text-sky-300'
+                      : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Hoy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setDate(yesterdayKey)}
+                  className={`flex-1 py-2 rounded-xl text-xs font-bold border transition-all ${
+                    date === yesterdayKey
+                      ? 'bg-sky-500/15 border-sky-500 text-sky-600 dark:text-sky-300'
+                      : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  Ayer
+                </button>
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Fecha
+                </label>
+                <div className="flex items-center bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-3 py-2.5">
+                  <Calendar size={16} className="text-slate-400 mr-2 shrink-0" />
+                  <input
+                    type="date"
+                    value={date}
+                    onChange={(e) => setDate(e.target.value)}
+                    className="w-full bg-transparent text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">
+                  Hora (opcional)
+                </label>
+                <div className="flex items-center bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-3 py-2.5">
+                  <Clock size={16} className="text-slate-400 mr-2 shrink-0" />
+                  <input
+                    type="time"
+                    value={time}
+                    onChange={(e) => setTime(e.target.value)}
+                    className="w-full bg-transparent text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none"
+                  />
+                </div>
               </div>
             </div>
           </div>
 
-          {/* Notes field */}
-          <div>
-            <label className="block text-xs font-semibold text-slate-400 mb-1">
+          {/* Notes field + One-tap Quick Chips */}
+          <div className="space-y-2">
+            <label className="block text-xs font-semibold text-slate-500 dark:text-slate-400">
               Nota (opcional)
             </label>
+            <div className="flex flex-wrap gap-1.5">
+              {QUICK_NOTES.map((chip) => {
+                const isSelected = note === chip;
+                return (
+                  <button
+                    key={chip}
+                    type="button"
+                    onClick={() => setNote(isSelected ? '' : chip)}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-semibold border transition-colors ${
+                      isSelected
+                        ? 'bg-sky-500/15 border-sky-500 text-sky-600 dark:text-sky-300'
+                        : 'bg-slate-100 dark:bg-slate-800 border-transparent text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    }`}
+                  >
+                    {chip}
+                  </button>
+                );
+              })}
+            </div>
             <input
               type="text"
-              placeholder="Ej: Aire acondicionado toda la noche"
+              placeholder="O escribe tu propia nota..."
               value={note}
               onChange={(e) => setNote(e.target.value)}
               className="w-full bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 focus:outline-none"
@@ -237,19 +337,21 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
           </div>
 
           {/* Error notice */}
-          {error && (
-            <div className="text-xs text-rose-500 font-semibold px-2">
-              {error}
-            </div>
-          )}
+          {error && <div className="text-xs sm:text-sm text-rose-500 font-semibold px-1">{error}</div>}
 
           {/* Submit Button */}
           <button
             type="submit"
-            className="w-full py-3.5 px-4 rounded-2xl bg-sky-600 hover:bg-sky-500 active:scale-[0.99] text-white font-bold text-sm shadow-md transition-all flex items-center justify-center gap-2 mt-2"
+            className={`w-full py-4 px-4 rounded-2xl active:scale-[0.99] text-white font-bold text-base shadow-md transition-all flex items-center justify-center gap-2 mt-2 ${
+              confirmingAnomaly
+                ? 'bg-amber-600 hover:bg-amber-500'
+                : 'bg-sky-600 hover:bg-sky-500'
+            }`}
           >
-            <Check size={18} strokeWidth={2.5} />
-            <span>Guardar</span>
+            <Check size={20} strokeWidth={2.5} />
+            <span>
+              {confirmingAnomaly ? 'Sí, el número está bien — Guardar' : 'Guardar Lectura'}
+            </span>
           </button>
         </form>
       </div>

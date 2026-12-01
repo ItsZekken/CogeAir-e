@@ -1,12 +1,20 @@
 import * as XLSX from 'xlsx';
-import type { MeterReading, ProcessedReading, AppSettings } from '../types';
-import { getDayOfWeekName } from './calculations';
+import type {
+  MeterReading,
+  ProcessedReading,
+  AppSettings,
+  BillCycleRecord,
+} from '../types';
+import { getDayOfWeekName, getTodayLocalKey } from './calculations';
 
 export function exportToExcel(
   processedReadings: ProcessedReading[],
-  settings: AppSettings
+  settings: AppSettings,
+  billRecords: BillCycleRecord[] = [],
+  effectiveRate?: number
 ) {
   const wb = XLSX.utils.book_new();
+  const rate = effectiveRate && effectiveRate > 0 ? effectiveRate : settings.tariffPerKwh;
 
   // Sheet 1: Lecturas detalladas
   const headers = [
@@ -15,13 +23,14 @@ export function exportToExcel(
     'Día Semana',
     'Horario',
     'Lectura (kWh)',
-    'Consumo Diario (kWh)',
+    'Consumo (kWh)',
+    'Promedio Diario (kWh/d)',
     `Costo Est. (${settings.currency})`,
     'Notas',
   ];
 
   const rows = processedReadings.map((r) => {
-    const cost = r.delta > 0 ? Math.round(r.delta * settings.tariffPerKwh) : 0;
+    const cost = r.delta > 0 ? Math.round(r.delta * rate) : 0;
     const dayNum = parseInt(r.date.slice(8), 10);
     return [
       r.date,
@@ -30,21 +39,20 @@ export function exportToExcel(
       r.time || '',
       r.value,
       r.delta > 0 ? r.delta : 0,
+      r.dailyAvg > 0 ? r.dailyAvg : 0,
       cost,
       r.note || '',
     ];
   });
 
-  const wsData = [headers, ...rows];
-  const ws = XLSX.utils.aoa_to_sheet(wsData);
-
-  // Auto-width columns
+  const ws = XLSX.utils.aoa_to_sheet([headers, ...rows]);
   ws['!cols'] = [
     { wch: 12 },
     { wch: 6 },
     { wch: 12 },
     { wch: 10 },
     { wch: 15 },
+    { wch: 16 },
     { wch: 22 },
     { wch: 16 },
     { wch: 30 },
@@ -52,9 +60,52 @@ export function exportToExcel(
 
   XLSX.utils.book_append_sheet(wb, ws, 'Lecturas');
 
-  // Trigger download
-  const dateStr = new Date().toISOString().slice(0, 10);
-  XLSX.writeFile(wb, `seguimiento-luz-${dateStr}.xlsx`);
+  // Sheet 2: Facturas Mensuales (if any)
+  if (billRecords.length > 0) {
+    const billHeaders = [
+      'Ciclo',
+      'Periodo',
+      `Valor Recibo (${settings.currency})`,
+      'kWh Medidos (App)',
+      'kWh Facturados (Recibo)',
+      'Diferencia kWh',
+      `Costo Real/kWh (${settings.currency})`,
+      `Cargos Fijos (${settings.currency})`,
+      'Pagada',
+      'Notas',
+    ];
+
+    const billRows = billRecords.map((rec) => [
+      rec.bill.periodKey,
+      rec.periodInfo.label,
+      rec.bill.totalAmount,
+      rec.measuredKwh || '',
+      rec.bill.billedKwh ?? '',
+      rec.kwhDiscrepancy ?? '',
+      rec.effectiveRatePerKwh ?? '',
+      rec.bill.fixedCharges ?? '',
+      rec.bill.paid ? 'Sí' : 'No',
+      rec.bill.note || '',
+    ]);
+
+    const wsBills = XLSX.utils.aoa_to_sheet([billHeaders, ...billRows]);
+    wsBills['!cols'] = [
+      { wch: 10 },
+      { wch: 18 },
+      { wch: 20 },
+      { wch: 18 },
+      { wch: 22 },
+      { wch: 15 },
+      { wch: 22 },
+      { wch: 18 },
+      { wch: 10 },
+      { wch: 30 },
+    ];
+    XLSX.utils.book_append_sheet(wb, wsBills, 'Facturas');
+  }
+
+  const dateStr = getTodayLocalKey();
+  XLSX.writeFile(wb, `coge-aire-${dateStr}.xlsx`);
 }
 
 export interface ImportResult {
@@ -80,14 +131,13 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
         }
 
         const worksheet = workbook.Sheets[firstSheetName];
-        const rawRows: any[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
+        const rawRows: unknown[][] = XLSX.utils.sheet_to_json(worksheet, { header: 1, defval: '' });
 
         if (rawRows.length < 2) {
           resolve({ success: false, imported: [], message: 'El archivo no contiene filas suficientes', count: 0 });
           return;
         }
 
-        // 1. Detect header row by scanning first 5 rows
         let headerRowIdx = -1;
         let colDate = -1;
         let colReading = -1;
@@ -110,16 +160,16 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
         }
 
         if (headerRowIdx === -1 || colDate === -1 || colReading === -1) {
-          // Fallback: assume column 0 is Date/Day, column 1 is Time, column 2 is Reading (like the user's table)
           colDate = 0;
           colReading = rawRows[0].length >= 3 ? 2 : 1;
           colTime = rawRows[0].length >= 3 ? 1 : -1;
           headerRowIdx = 0;
         }
 
+        const now = new Date();
         const parsedReadings: MeterReading[] = [];
-        let currentYear = 2026;
-        let currentMonth = 9; // Default starting month: September (based on day 21)
+        let currentYear = now.getFullYear();
+        let currentMonth = now.getMonth() + 1;
         let lastDayNum = -1;
 
         for (let r = headerRowIdx + 1; r < rawRows.length; r++) {
@@ -131,9 +181,8 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
           const timeRaw = colTime !== -1 ? String(row[colTime] || '').trim() : '';
           const noteRaw = colNote !== -1 ? String(row[colNote] || '').trim() : '';
 
-          // Parse reading value
           if (readingRaw === undefined || readingRaw === null || readingRaw === '') {
-            continue; // Skip empty readings like Day 29 or Day 10
+            continue;
           }
 
           let valueNum = NaN;
@@ -146,7 +195,6 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
 
           if (isNaN(valueNum) || valueNum <= 0) continue;
 
-          // Parse date
           let finalDateStr = '';
 
           if (dateRaw instanceof Date && !isNaN(dateRaw.getTime())) {
@@ -156,19 +204,17 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
             finalDateStr = `${y}-${m}-${d}`;
           } else if (typeof dateRaw === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateRaw.trim())) {
             finalDateStr = dateRaw.trim();
-          } else if (typeof dateRaw === 'string' && /^\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4}$/.test(dateRaw.trim())) {
-            const parts = dateRaw.trim().split(/[\/\-\.]/);
+          } else if (typeof dateRaw === 'string' && /^\d{1,2}[/\-.]\d{1,2}[/\-.]\d{2,4}$/.test(dateRaw.trim())) {
+            const parts = dateRaw.trim().split(/[/\-.]/);
             const d = String(parseInt(parts[0], 10)).padStart(2, '0');
             const m = String(parseInt(parts[1], 10)).padStart(2, '0');
             let y = parts[2];
             if (y.length === 2) y = '20' + y;
             finalDateStr = `${y}-${m}-${d}`;
           } else {
-            // Likely just day number (e.g. 21, 22, 23, ..., 1, 2, ...)
             const dayNum = parseInt(String(dateRaw).replace(/[^0-9]/g, ''), 10);
             if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) {
               if (lastDayNum !== -1 && dayNum < lastDayNum) {
-                // Rollover month! (e.g. 30 -> 1)
                 currentMonth += 1;
                 if (currentMonth > 12) {
                   currentMonth = 1;
@@ -203,7 +249,6 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
           return;
         }
 
-        // Deduplicate by date (keep last occurrence)
         const dedupMap = new Map<string, MeterReading>();
         for (const item of parsedReadings) {
           dedupMap.set(item.date, item);
@@ -216,12 +261,13 @@ export async function parseExcelFile(file: File): Promise<ImportResult> {
           message: `Se importaron ${sorted.length} lecturas correctamente`,
           count: sorted.length,
         });
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error('Error parsing excel file', err);
+        const msg = err instanceof Error ? err.message : 'Formato no soportado';
         resolve({
           success: false,
           imported: [],
-          message: `Error al procesar el archivo: ${err?.message || 'Formato no soportado'}`,
+          message: `Error al procesar el archivo: ${msg}`,
           count: 0,
         });
       }

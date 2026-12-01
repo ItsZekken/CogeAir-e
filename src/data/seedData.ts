@@ -7,8 +7,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
   currency: '$',
   dailyTargetKwh: 5.0,
   monthlyTargetKwh: 140,
+  monthlyTargetCost: 150000,
+  targetUnit: 'kwh',
   targetNature: 'ceiling',
   billingCutoffDay: undefined,
   interpolateSkippedDays: true,
   theme: 'dark',
+  largeText: false,
 };
