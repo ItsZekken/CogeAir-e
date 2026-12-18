@@ -15,9 +15,14 @@ import type { MeterReading, MonthlyBill } from './types';
 
 export function App() {
   const {
+    readings,
+    bills,
     settings,
     processedReadings,
     dailySeries,
+    canonicalDailySeries,
+    explicitCutoffs,
+    getPeriodForDate,
     latestProcessed,
     availableMonths,
     canonicalMonths,
@@ -31,6 +36,7 @@ export function App() {
     billDrivers,
     pendingBillPeriod,
     insights,
+    storageProtection,
     addReading,
     updateReading,
     deleteReading,
@@ -40,8 +46,11 @@ export function App() {
     updateSettings,
     resetToDefault,
     exportToJson,
+    shareBackupToApps,
+    dismissBackupReminder,
     exportToExcelFile,
-    importFromJson,
+    importFromJsonFiles,
+    undoLastImport,
     importFromExcelFile,
   } = useMeterData();
 
@@ -57,13 +66,14 @@ export function App() {
   const [isBillModalOpen, setIsBillModalOpen] = useState(false);
   const [billToEdit, setBillToEdit] = useState<MonthlyBill | null>(null);
   const [billDefaultPeriod, setBillDefaultPeriod] = useState<string | undefined>(undefined);
+  const [billDefaultCutoffDate, setBillDefaultCutoffDate] = useState<string | undefined>(undefined);
 
   // Friendly Toast Notification
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
-    setTimeout(() => setToastMessage(null), 3200);
+    setTimeout(() => setToastMessage(null), 3400);
   }, []);
 
   const handleOpenAddReading = () => {
@@ -76,32 +86,55 @@ export function App() {
     setIsReadingModalOpen(true);
   };
 
-  const handleSaveReading = (data: { date: string; value: number; time?: string; note?: string }) => {
+  const handleSaveReading = (data: {
+    date: string;
+    value: number;
+    time?: string;
+    note?: string;
+    isCutoff?: boolean;
+  }) => {
     if (readingToEdit) {
       updateReading(readingToEdit.id, data);
-      showToast('Lectura actualizada');
+      showToast(data.isCutoff ? 'Lectura y fecha de corte actualizadas' : 'Lectura actualizada');
     } else {
       addReading(data);
-      showToast('¡Lectura guardada!');
+      showToast(data.isCutoff ? '¡Lectura guardada y ciclo cerrado!' : '¡Lectura guardada!');
     }
   };
 
-  const handleOpenAddBill = (defaultPeriodKey?: string) => {
+  const handleOpenAddBill = (defaultPeriodKey?: string, suggestedCutoffDate?: string) => {
     setBillToEdit(null);
     setBillDefaultPeriod(defaultPeriodKey || pendingBillPeriod?.periodKey);
+    setBillDefaultCutoffDate(suggestedCutoffDate || pendingBillPeriod?.suggestedCutoffDate);
     setIsBillModalOpen(true);
   };
 
   const handleEditBill = (bill: MonthlyBill) => {
     setBillToEdit(bill);
     setBillDefaultPeriod(bill.periodKey);
+    setBillDefaultCutoffDate(bill.cutoffDate);
     setIsBillModalOpen(true);
   };
 
   const handleSaveBill = (input: Parameters<typeof saveBill>[0]) => {
     saveBill(input);
-    showToast(billToEdit ? 'Recibo actualizado' : '¡Recibo guardado! Modelo calibrado');
+    showToast(billToEdit ? 'Recibo actualizado' : '¡Recibo y fecha de corte guardados!');
   };
+
+  const handleShareBackupWithToast = useCallback(async () => {
+    const res = await shareBackupToApps();
+    if (res === 'shared') {
+      showToast('¡Respaldo compartido correctamente!');
+    } else if (res === 'downloaded') {
+      showToast('Respaldo descargado en tu dispositivo');
+    }
+    return res;
+  }, [shareBackupToApps, showToast]);
+
+  const handleDownloadBackupWithToast = useCallback(() => {
+    exportToJson();
+    showToast('Respaldo guardado en Descargas');
+  }, [exportToJson, showToast]);
 
   const handleShareSummary = useCallback(async () => {
     const text = buildShareSummary({
@@ -120,7 +153,6 @@ export function App() {
         });
         return;
       } catch (err) {
-        // User cancelled native share sheet
         if (err instanceof Error && err.name === 'AbortError') return;
       }
     }
@@ -159,11 +191,15 @@ export function App() {
             currentProjection={currentProjection}
             costModel={costModel}
             pendingBillPeriod={pendingBillPeriod}
+            storageProtection={storageProtection}
             insights={insights}
             weekdayStats={weekdayStats}
             onOpenAdd={handleOpenAddReading}
             onOpenAddBill={handleOpenAddBill}
             onShareSummary={handleShareSummary}
+            onShareBackup={handleShareBackupWithToast}
+            onDownloadBackup={handleDownloadBackupWithToast}
+            onDismissBackupReminder={dismissBackupReminder}
           />
         )}
 
@@ -185,11 +221,15 @@ export function App() {
             processedReadings={processedReadings}
             settings={settings}
             effectiveRate={costModel.effectiveRate}
+            getPeriodForDate={getPeriodForDate}
+            storageProtection={storageProtection}
             onEditReading={handleEditReading}
             onDeleteReading={deleteReading}
             onExportExcel={exportToExcelFile}
-            onExportJson={exportToJson}
-            onImportJson={importFromJson}
+            onExportJson={handleDownloadBackupWithToast}
+            onShareBackup={shareBackupToApps}
+            onImportJsonFiles={importFromJsonFiles}
+            onUndoLastImport={undoLastImport}
             onImportExcel={importFromExcelFile}
           />
         )}
@@ -198,8 +238,14 @@ export function App() {
           <SettingsView
             settings={settings}
             costModel={costModel}
+            storageProtection={storageProtection}
+            readingsCount={readings.length}
+            billsCount={bills.length}
             onUpdateSettings={updateSettings}
             onResetData={resetToDefault}
+            onExportJson={handleDownloadBackupWithToast}
+            onShareBackup={shareBackupToApps}
+            onImportJsonFiles={importFromJsonFiles}
             isInstallable={isInstallable}
             isInstalled={isInstalled}
             onPromptInstall={promptInstall}
@@ -234,7 +280,11 @@ export function App() {
             setReadingToEdit(null);
           }}
           onSave={handleSaveReading}
+          onSwitchToAddBill={(suggestedDate) => {
+            handleOpenAddBill(suggestedDate.slice(0, 7), suggestedDate);
+          }}
           initialReading={readingToEdit}
+          allReadings={readings}
           latestProcessed={latestProcessed}
           typicalDailyAvg={activeMonthSummary.dailyAvg || totalSummary.dailyAvg}
           effectiveRate={costModel.effectiveRate}
@@ -245,17 +295,21 @@ export function App() {
       {/* Quick Add / Edit Monthly Bill Modal */}
       {isBillModalOpen && (
         <AddBillModal
-          key={billToEdit?.id || billDefaultPeriod || 'new-bill'}
+          key={billToEdit?.id || billDefaultCutoffDate || billDefaultPeriod || 'new-bill'}
           isOpen={isBillModalOpen}
           onClose={() => {
             setIsBillModalOpen(false);
             setBillToEdit(null);
             setBillDefaultPeriod(undefined);
+            setBillDefaultCutoffDate(undefined);
           }}
           onSave={handleSaveBill}
           initialBill={billToEdit}
           defaultPeriodKey={billDefaultPeriod}
+          defaultCutoffDate={billDefaultCutoffDate}
           monthlyBuckets={canonicalMonths}
+          canonicalDailySeries={canonicalDailySeries}
+          explicitCutoffs={explicitCutoffs}
           settings={settings}
         />
       )}

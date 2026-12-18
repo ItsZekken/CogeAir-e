@@ -9,7 +9,7 @@ import {
   Receipt,
 } from 'lucide-react';
 import type { CycleProjection } from '../types';
-import { formatCurrency } from '../utils/calculations';
+import { formatCurrency, formatShortDate } from '../utils/calculations';
 
 interface HeroProjectionCardProps {
   projection: CycleProjection;
@@ -46,6 +46,9 @@ export const HeroProjectionCard: React.FC<HeroProjectionCardProps> = ({
     status,
     costModelDescription,
     isCalibrated,
+    isOpenCycle,
+    isOverdueCutoff,
+    periodStartDate,
   } = projection;
 
   const isCurrencyPrimary = targetUnit === 'currency';
@@ -125,7 +128,12 @@ export const HeroProjectionCard: React.FC<HeroProjectionCardProps> = ({
               </button>
             </div>
             <div className="text-xs text-slate-400">
-              Día {daysElapsed} de {daysTotal} • {daysRemaining === 0 ? 'Ciclo cerrado' : `faltan ${daysRemaining} días`}
+              Desde {formatShortDate(periodStartDate)} • Día {daysElapsed}
+              {isOverdueCutoff
+                ? ' • Esperando fecha de corte'
+                : ` de ${isOpenCycle ? '~' : ''}${daysTotal} • ${
+                    daysRemaining === 0 ? 'Ciclo cerrado' : `faltan ${daysRemaining} días`
+                  }`}
             </div>
           </div>
         </div>
@@ -214,14 +222,16 @@ export const HeroProjectionCard: React.FC<HeroProjectionCardProps> = ({
           <span>{costModelDescription}</span>
         </div>
 
-        {!isCalibrated && onQuickAddBill && (
+        {(!isCalibrated || isOverdueCutoff) && onQuickAddBill && (
           <button
             type="button"
             onClick={onQuickAddBill}
             className="inline-flex items-center gap-1 text-xs font-bold text-emerald-400 hover:text-emerald-300 transition-colors"
           >
             <Receipt size={13} />
-            <span>Anotar recibo para calibrar</span>
+            <span>
+              {isOverdueCutoff ? 'Definir fecha de corte y recibo' : 'Anotar recibo para calibrar'}
+            </span>
           </button>
         )}
       </div>

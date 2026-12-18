@@ -27,6 +27,7 @@ import { MetricCard } from './MetricCard';
 import { HeroProjectionCard } from './HeroProjectionCard';
 import { InsightsCard } from './InsightsCard';
 import { PendingBillBanner } from './PendingBillBanner';
+import { BackupReminderBanner } from './BackupReminderBanner';
 import type {
   ProcessedReading,
   DailyDataPoint,
@@ -34,7 +35,9 @@ import type {
   CycleProjection,
   CostModel,
   InsightItem,
+  StorageProtectionStatus,
 } from '../types';
+import type { PendingBillPrompt } from '../utils/billingModel';
 import {
   formatCurrency,
   formatShortDate,
@@ -54,17 +57,16 @@ interface DashboardViewProps {
   totalSummary: PeriodSummary;
   currentProjection: CycleProjection | null;
   costModel: CostModel;
-  pendingBillPeriod: {
-    periodKey: string;
-    periodLabel: string;
-    periodName: string;
-    measuredKwh: number;
-  } | null;
+  pendingBillPeriod: PendingBillPrompt | null;
+  storageProtection: StorageProtectionStatus;
   insights: InsightItem[];
   weekdayStats: WeekdayStats[];
   onOpenAdd: () => void;
-  onOpenAddBill: (periodKey?: string) => void;
+  onOpenAddBill: (periodKey?: string, suggestedCutoffDate?: string) => void;
   onShareSummary: () => void;
+  onShareBackup: () => void;
+  onDownloadBackup: () => void;
+  onDismissBackupReminder: () => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -79,11 +81,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   currentProjection,
   costModel,
   pendingBillPeriod,
+  storageProtection,
   insights,
   weekdayStats,
   onOpenAdd,
   onOpenAddBill,
   onShareSummary,
+  onShareBackup,
+  onDownloadBackup,
+  onDismissBackupReminder,
 }) => {
   const [selectedPeriod, setSelectedPeriod] = useState<string>('active');
 
@@ -122,13 +128,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="space-y-6 pb-28 md:pb-12">
-      {/* 0. Contextual Prompt for Unrecorded Closed Bill */}
+      {/* 0. Backup Protection Reminder (or Auto-Recovery notice) */}
+      <BackupReminderBanner
+        storageProtection={storageProtection}
+        onShareBackup={onShareBackup}
+        onDownloadBackup={onDownloadBackup}
+        onDismiss={onDismissBackupReminder}
+      />
+
+      {/* 0b. Contextual Prompt for Unrecorded Closed Bill or Overdue Cutoff */}
       {pendingBillPeriod && (
         <PendingBillBanner
           periodName={pendingBillPeriod.periodName}
           periodLabel={pendingBillPeriod.periodLabel}
           measuredKwh={pendingBillPeriod.measuredKwh}
-          onAddBill={() => onOpenAddBill(pendingBillPeriod.periodKey)}
+          suggestedCutoffDate={pendingBillPeriod.suggestedCutoffDate}
+          isAwaitingCutoff={pendingBillPeriod.isAwaitingCutoff}
+          onAddBill={() =>
+            onOpenAddBill(pendingBillPeriod.periodKey, pendingBillPeriod.suggestedCutoffDate)
+          }
         />
       )}
 

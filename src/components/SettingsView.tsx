@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import {
   Sun,
   Moon,
@@ -14,15 +14,32 @@ import {
   ChevronUp,
   Type,
   Sparkles,
+  ShieldCheck,
+  Share2,
+  Upload,
+  AlertTriangle,
 } from 'lucide-react';
-import type { AppSettings, CostModel, TargetNature, TargetUnit } from '../types';
+import type {
+  AppSettings,
+  CostModel,
+  StorageProtectionStatus,
+  TargetNature,
+  TargetUnit,
+} from '../types';
 import { formatCurrency } from '../utils/calculations';
+import type { JsonImportReport } from '../hooks/useMeterData';
 
 interface SettingsViewProps {
   settings: AppSettings;
   costModel: CostModel;
+  storageProtection: StorageProtectionStatus;
+  readingsCount: number;
+  billsCount: number;
   onUpdateSettings: (newPartial: Partial<AppSettings>) => void;
   onResetData: () => void;
+  onExportJson: () => void;
+  onShareBackup: () => Promise<'shared' | 'downloaded' | 'cancelled'>;
+  onImportJsonFiles: (jsonStrings: string[]) => Promise<JsonImportReport>;
   isInstallable?: boolean;
   isInstalled?: boolean;
   onPromptInstall?: () => void;
@@ -31,8 +48,14 @@ interface SettingsViewProps {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   costModel,
+  storageProtection,
+  readingsCount,
+  billsCount,
   onUpdateSettings,
   onResetData,
+  onExportJson,
+  onShareBackup,
+  onImportJsonFiles,
   isInstallable = false,
   isInstalled = false,
   onPromptInstall,
@@ -58,7 +81,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   );
   const [showAdvancedTarget, setShowAdvancedTarget] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [showDangerZone, setShowDangerZone] = useState(false);
   const [resetConfirm, setResetConfirm] = useState(false);
+  const [backupFeedback, setBackupFeedback] = useState<string | null>(null);
+  const backupInputRef = useRef<HTMLInputElement>(null);
 
   // Sync local form state cleanly when settings prop changes (e.g. IndexedDB hydration or backup restore)
   const [prevSettings, setPrevSettings] = useState(settings);
@@ -337,10 +363,10 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               </div>
             </div>
 
-            {/* Billing Cutoff Day */}
+            {/* Billing Cutoff Day (Global Exception / Fallback Only) */}
             <div>
               <label className="block text-xs font-bold text-slate-500 dark:text-slate-400 mb-1.5 uppercase">
-                Día de corte del recibo
+                Día de corte de referencia (solo excepción)
               </label>
               <div className="flex items-center bg-slate-50 dark:bg-slate-800/60 rounded-2xl border border-slate-200/80 dark:border-slate-700/60 px-4 py-3">
                 <input
@@ -348,15 +374,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   inputMode="numeric"
                   min="1"
                   max="31"
-                  placeholder="Fin de mes (calendario)"
+                  placeholder="Sin día fijo (definir en cada recibo)"
                   value={billingCutoffDay}
                   onChange={(e) => setBillingCutoffDay(e.target.value)}
                   className="w-full bg-transparent text-base font-bold text-slate-900 dark:text-slate-100 focus:outline-none"
                 />
                 <span className="text-xs font-semibold text-slate-400">del mes</span>
               </div>
-              <p className="text-xs text-slate-400 mt-1">
-                Ej: si el contador lo leen los días 25, escribe 25. Déjalo vacío para mes calendario.
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                Cada mes puedes poner la fecha exacta de corte al anotar el recibo. Este número solo se usa como referencia cuando aún no has puesto cortes.
               </p>
             </div>
 
@@ -512,49 +538,189 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         )}
       </div>
 
-      {/* Reset Data Card */}
-      <div className="bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 rounded-3xl p-6 shadow-sm">
-        <div className="flex items-center justify-between gap-3">
-          <div>
-            <div className="text-sm font-bold text-slate-800 dark:text-slate-200">
-              Borrar todos los datos
+      {/* Data Protection & Backup Vault Card */}
+      <div className="bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 rounded-3xl p-6 shadow-sm space-y-4">
+        <div className="flex items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+              <ShieldCheck size={19} strokeWidth={2.4} />
             </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Elimina todas las lecturas y recibos guardados para empezar desde cero
+            <div>
+              <div className="text-base font-bold text-slate-900 dark:text-slate-100">
+                Protección y Respaldo de Datos
+              </div>
+              <div className="text-xs text-slate-500 dark:text-slate-400">
+                {readingsCount} lecturas • {billsCount} recibos guardados
+              </div>
             </div>
           </div>
 
-          {resetConfirm ? (
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  onResetData();
-                  setResetConfirm(false);
-                }}
-                className="px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold"
-              >
-                Sí, borrar
-              </button>
-              <button
-                type="button"
-                onClick={() => setResetConfirm(false)}
-                className="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold"
-              >
-                Cancelar
-              </button>
-            </div>
-          ) : (
-            <button
-              type="button"
-              onClick={() => setResetConfirm(true)}
-              className="p-3 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-500 hover:text-rose-500 transition-colors shrink-0"
-              aria-label="Borrar todos los datos"
-            >
-              <RotateCcw size={18} />
-            </button>
-          )}
+          <span
+            className={`text-[11px] font-bold px-2.5 py-1 rounded-xl shrink-0 ${
+              storageProtection.isPersisted
+                ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
+                : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400'
+            }`}
+          >
+            {storageProtection.isPersisted ? 'Protegido' : 'Copia local'}
+          </span>
         </div>
+
+        <div className="text-xs text-slate-600 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 p-3.5 rounded-2xl border border-slate-200/60 dark:border-slate-700/40 space-y-1.5 leading-relaxed">
+          <div>
+            <strong>Último respaldo externo:</strong>{' '}
+            {storageProtection.lastBackupAt
+              ? new Date(storageProtection.lastBackupAt).toLocaleDateString('es-CO', {
+                  day: 'numeric',
+                  month: 'short',
+                  year: 'numeric',
+                })
+              : 'Aún no has guardado una copia fuera del navegador'}
+          </div>
+          <p className="text-slate-500 dark:text-slate-400">
+            Tus datos se guardan en 3 copias internas del navegador. Sin embargo, <strong>si borras el historial y datos de sitios en Chrome</strong>, el navegador puede borrar todo. Envíate el respaldo por WhatsApp una vez a la semana para tenerlos 100% seguros.
+          </p>
+        </div>
+
+        <input
+          type="file"
+          ref={backupInputRef}
+          accept=".json"
+          multiple
+          className="hidden"
+          onChange={async (e) => {
+            const files = Array.from(e.target.files || []);
+            if (files.length === 0) return;
+            const texts = await Promise.all(files.map((f) => f.text()));
+            const report = await onImportJsonFiles(texts);
+            setBackupFeedback(report.message);
+            setTimeout(() => setBackupFeedback(null), 6000);
+            if (backupInputRef.current) backupInputRef.current.value = '';
+          }}
+        />
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+          <button
+            type="button"
+            onClick={async () => {
+              const res = await onShareBackup();
+              if (res === 'shared') {
+                setBackupFeedback('¡Copia compartida correctamente!');
+              } else if (res === 'downloaded') {
+                setBackupFeedback('¡Respaldo descargado en tu celular!');
+              }
+              setTimeout(() => setBackupFeedback(null), 4000);
+            }}
+            className="py-3 px-4 rounded-2xl bg-emerald-600 hover:bg-emerald-500 active:scale-[0.99] text-white font-bold text-xs sm:text-sm shadow-sm transition-all flex items-center justify-center gap-2"
+          >
+            <Share2 size={16} />
+            <span>Enviar por WhatsApp</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onExportJson();
+              setBackupFeedback('Archivo de respaldo descargado');
+              setTimeout(() => setBackupFeedback(null), 4000);
+            }}
+            className="py-3 px-4 rounded-2xl bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-2"
+          >
+            <Download size={16} />
+            <span>Descargar archivo</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => backupInputRef.current?.click()}
+          className="w-full py-2.5 px-4 rounded-2xl bg-sky-50 dark:bg-sky-950/50 hover:bg-sky-100 dark:hover:bg-sky-900/50 text-sky-700 dark:text-sky-300 font-bold text-xs sm:text-sm transition-all flex items-center justify-center gap-2 border border-sky-200/70 dark:border-sky-900/50"
+        >
+          <Upload size={16} />
+          <span>Restaurar o fusionar respaldos (.json)</span>
+        </button>
+
+        {backupFeedback && (
+          <div className="p-3 rounded-2xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 text-xs font-bold text-center">
+            {backupFeedback}
+          </div>
+        )}
+      </div>
+
+      {/* Hardened Reset Data Card (Collapsed behind accordion to prevent accidental taps) */}
+      <div className="bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 rounded-3xl overflow-hidden shadow-sm">
+        <button
+          type="button"
+          onClick={() => {
+            setShowDangerZone((prev) => !prev);
+            setResetConfirm(false);
+          }}
+          className="w-full px-6 py-4 flex items-center justify-between text-xs font-bold text-slate-500 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+        >
+          <span className="inline-flex items-center gap-2">
+            <AlertTriangle size={15} className="text-slate-400" />
+            <span>Opciones de reinicio (zona delicada)</span>
+          </span>
+          {showDangerZone ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+        </button>
+
+        {showDangerZone && (
+          <div className="px-6 pb-6 pt-2 space-y-4 border-t border-slate-100 dark:border-slate-800">
+            <div className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Esta acción borra tus <strong>{readingsCount} lecturas</strong> y{' '}
+              <strong>{billsCount} recibos</strong> de la pantalla para empezar desde cero. Antes de borrar, te recomendamos descargar un respaldo.
+            </div>
+
+            {resetConfirm ? (
+              <div className="p-4 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 space-y-3">
+                <div className="text-xs font-bold text-rose-700 dark:text-rose-300">
+                  ¿Segura que quieres borrar los {readingsCount + billsCount} registros?
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onExportJson();
+                      onResetData();
+                      setResetConfirm(false);
+                      setShowDangerZone(false);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700"
+                  >
+                    Respaldar y borrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onResetData();
+                      setResetConfirm(false);
+                      setShowDangerZone(false);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-rose-100 dark:bg-rose-900/60 text-rose-700 dark:text-rose-200 text-xs font-bold"
+                  >
+                    Solo borrar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setResetConfirm(false)}
+                    className="px-3.5 py-2 rounded-xl bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-semibold"
+                  >
+                    Cancelar
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setResetConfirm(true)}
+                className="inline-flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:text-rose-500 text-xs font-bold transition-colors"
+              >
+                <RotateCcw size={15} />
+                <span>Borrar todos los datos</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

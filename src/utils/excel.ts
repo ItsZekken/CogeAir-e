@@ -26,6 +26,7 @@ export function exportToExcel(
     'Consumo (kWh)',
     'Promedio Diario (kWh/d)',
     `Costo Est. (${settings.currency})`,
+    'Día Corte',
     'Notas',
   ];
 
@@ -41,6 +42,7 @@ export function exportToExcel(
       r.delta > 0 ? r.delta : 0,
       r.dailyAvg > 0 ? r.dailyAvg : 0,
       cost,
+      r.isCutoff ? 'Sí' : '',
       r.note || '',
     ];
   });
@@ -55,6 +57,7 @@ export function exportToExcel(
     { wch: 16 },
     { wch: 22 },
     { wch: 16 },
+    { wch: 10 },
     { wch: 30 },
   ];
 
@@ -65,6 +68,8 @@ export function exportToExcel(
     const billHeaders = [
       'Ciclo',
       'Periodo',
+      'Inicio Ciclo',
+      'Fecha Corte',
       `Valor Recibo (${settings.currency})`,
       'kWh Medidos (App)',
       'kWh Facturados (Recibo)',
@@ -78,6 +83,8 @@ export function exportToExcel(
     const billRows = billRecords.map((rec) => [
       rec.bill.periodKey,
       rec.periodInfo.label,
+      rec.periodInfo.startDate,
+      rec.bill.cutoffDate || rec.periodInfo.endDate,
       rec.bill.totalAmount,
       rec.measuredKwh || '',
       rec.bill.billedKwh ?? '',
@@ -92,6 +99,8 @@ export function exportToExcel(
     wsBills['!cols'] = [
       { wch: 10 },
       { wch: 18 },
+      { wch: 12 },
+      { wch: 12 },
       { wch: 20 },
       { wch: 18 },
       { wch: 22 },

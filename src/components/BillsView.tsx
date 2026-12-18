@@ -27,7 +27,7 @@ import type {
   CostModel,
   MonthlyBill,
 } from '../types';
-import { formatCurrency } from '../utils/calculations';
+import { formatCurrency, formatShortDate } from '../utils/calculations';
 
 interface BillsViewProps {
   billRecords: BillCycleRecord[];
@@ -337,8 +337,18 @@ export const BillsView: React.FC<BillsViewProps> = ({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div>
-                      <div className="text-sm font-bold text-slate-500 dark:text-slate-400">
-                        {rec.periodInfo.label}
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-slate-500 dark:text-slate-400">
+                          {rec.periodInfo.label}
+                        </span>
+                        {rec.bill.cutoffDate && (
+                          <span className="text-[11px] font-bold px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                            Corte: {formatShortDate(rec.bill.cutoffDate)}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        {formatShortDate(rec.periodInfo.startDate)} – {formatShortDate(rec.periodInfo.endDate)} ({rec.periodInfo.totalDays} días)
                       </div>
                       <div className="text-2xl sm:text-3xl font-extrabold text-slate-900 dark:text-slate-50 mt-0.5">
                         {formatCurrency(rec.bill.totalAmount, settings.currency)}

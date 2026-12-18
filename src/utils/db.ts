@@ -1,11 +1,23 @@
-import type { MeterReading, AppSettings, MonthlyBill } from '../types';
+import type { MeterReading, AppSettings, MonthlyBill, BackupMeta } from '../types';
 import { DEFAULT_SETTINGS } from '../data/seedData';
 
 const DB_NAME = 'SeguimientoLuzDB';
-const DB_VERSION = 2;
+const DB_VERSION = 3;
 const STORE_READINGS = 'readings';
 const STORE_SETTINGS = 'settings';
 const STORE_BILLS = 'bills';
+const STORE_VAULT = 'vault';
+
+export interface StoredVaultRecord {
+  version: 3;
+  app: 'seguimiento-luz';
+  updatedAt: string;
+  revision: number;
+  readings: MeterReading[];
+  bills: MonthlyBill[];
+  settings: AppSettings;
+  meta: BackupMeta;
+}
 
 let dbPromise: Promise<IDBDatabase> | null = null;
 
@@ -49,6 +61,10 @@ export function openDB(): Promise<IDBDatabase> {
       if (!db.objectStoreNames.contains(STORE_BILLS)) {
         const billsStore = db.createObjectStore(STORE_BILLS, { keyPath: 'id' });
         billsStore.createIndex('periodKey', 'periodKey', { unique: false });
+      }
+
+      if (!db.objectStoreNames.contains(STORE_VAULT)) {
+        db.createObjectStore(STORE_VAULT, { keyPath: 'key' });
       }
     };
 
@@ -334,5 +350,73 @@ export async function dbSaveSettings(settings: AppSettings): Promise<void> {
     });
   } catch (err) {
     console.error('Error saving settings to IndexedDB', err);
+  }
+}
+
+// ==========================================
+// VAULT SNAPSHOTS (ATOMIC MIRROR & UNDO)
+// ==========================================
+
+export async function dbGetVaultSnapshot(key = 'current'): Promise<StoredVaultRecord | null> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      if (!db.objectStoreNames.contains(STORE_VAULT)) {
+        resolve(null);
+        return;
+      }
+      const tx = db.transaction(STORE_VAULT, 'readonly');
+      const store = tx.objectStore(STORE_VAULT);
+      const request = store.get(key);
+
+      request.onsuccess = () => {
+        resolve(request.result?.data ?? null);
+      };
+      request.onerror = () => resolve(null);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function dbSaveVaultSnapshot(
+  snapshot: StoredVaultRecord,
+  key = 'current'
+): Promise<boolean> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      if (!db.objectStoreNames.contains(STORE_VAULT)) {
+        resolve(false);
+        return;
+      }
+      const tx = db.transaction(STORE_VAULT, 'readwrite');
+      const store = tx.objectStore(STORE_VAULT);
+      const request = store.put({ key, data: snapshot });
+
+      request.onsuccess = () => resolve(true);
+      request.onerror = () => resolve(false);
+    });
+  } catch {
+    return false;
+  }
+}
+
+export async function dbDeleteVaultSnapshot(key: string): Promise<void> {
+  try {
+    const db = await openDB();
+    return new Promise((resolve) => {
+      if (!db.objectStoreNames.contains(STORE_VAULT)) {
+        resolve();
+        return;
+      }
+      const tx = db.transaction(STORE_VAULT, 'readwrite');
+      const store = tx.objectStore(STORE_VAULT);
+      const request = store.delete(key);
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+    });
+  } catch {
+    // ignore
   }
 }

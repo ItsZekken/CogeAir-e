@@ -1,5 +1,6 @@
 import type {
   MeterReading,
+  MonthlyBill,
   ProcessedReading,
   DailyDataPoint,
   BillingPeriodInfo,
@@ -7,6 +8,13 @@ import type {
   CostModel,
   CycleProjection,
 } from '../types';
+
+export interface ExplicitCutoffInput {
+  cutoffDate: string; // YYYY-MM-DD (inclusive end of cycle)
+  periodKey?: string; // Optional preferred 'YYYY-MM'
+  startDate?: string; // Optional explicit start override
+  source: 'bill' | 'reading';
+}
 
 export function parseDate(dateStr: string): Date {
   const [year, month, day] = dateStr.split('-').map(Number);
@@ -18,6 +26,116 @@ export function formatDateKey(d: Date): string {
   const m = String(d.getMonth() + 1).padStart(2, '0');
   const day = String(d.getDate()).padStart(2, '0');
   return `${y}-${m}-${day}`;
+}
+
+export function addDays(dateStr: string, days: number): string {
+  const d = parseDate(dateStr);
+  d.setDate(d.getDate() + days);
+  return formatDateKey(d);
+}
+
+export function diffDaysInclusive(startDate: string, endDate: string): number {
+  const diffMs = parseDate(endDate).getTime() - parseDate(startDate).getTime();
+  return Math.round(diffMs / (1000 * 60 * 60 * 24)) + 1;
+}
+
+export function shiftMonthsSameDay(dateStr: string, deltaMonths: number): string {
+  const [y, m, d] = dateStr.split('-').map(Number);
+  const targetZeroMonth = m - 1 + deltaMonths;
+  const targetYear = y + Math.floor(targetZeroMonth / 12);
+  const targetMonth = ((targetZeroMonth % 12) + 12) % 12 + 1;
+  const daysInTarget = new Date(targetYear, targetMonth, 0).getDate();
+  const clampedDay = Math.min(d, daysInTarget);
+  return `${targetYear}-${String(targetMonth).padStart(2, '0')}-${String(clampedDay).padStart(2, '0')}`;
+}
+
+function advanceYearMonth(ym: string, delta: number): string {
+  const [y, m] = ym.split('-').map(Number);
+  const zeroM = m - 1 + delta;
+  const targetY = y + Math.floor(zeroM / 12);
+  const targetM = ((zeroM % 12) + 12) % 12 + 1;
+  return `${targetY}-${String(targetM).padStart(2, '0')}`;
+}
+
+function makeDateForMonthDay(year: number, month: number, day: number): string {
+  const maxDay = new Date(year, month, 0).getDate();
+  const clamped = Math.min(Math.max(1, day), maxDay);
+  return `${year}-${String(month).padStart(2, '0')}-${String(clamped).padStart(2, '0')}`;
+}
+
+function findPrevFallbackCutoff(beforeDate: string, cutoffDay: number): string {
+  const [y, m] = beforeDate.split('-').map(Number);
+  // Search backwards from current month to find a cutoff at least 15 days before `beforeDate`
+  for (let offset = 0; offset <= 3; offset++) {
+    const ym = advanceYearMonth(`${y}-${String(m).padStart(2, '0')}`, -offset);
+    const [cy, cm] = ym.split('-').map(Number);
+    const candidate = makeDateForMonthDay(cy, cm, cutoffDay);
+    if (diffDaysInclusive(candidate, beforeDate) >= 16) {
+      return candidate;
+    }
+  }
+  return shiftMonthsSameDay(beforeDate, -1);
+}
+
+function findNextFallbackCutoff(fromStartDate: string, cutoffDay: number): string {
+  const [y, m] = fromStartDate.split('-').map(Number);
+  // Search forwards from start month to find the first cutoff at least 15 days after `fromStartDate`
+  for (let offset = 0; offset <= 3; offset++) {
+    const ym = advanceYearMonth(`${y}-${String(m).padStart(2, '0')}`, offset);
+    const [cy, cm] = ym.split('-').map(Number);
+    const candidate = makeDateForMonthDay(cy, cm, cutoffDay);
+    if (diffDaysInclusive(fromStartDate, candidate) >= 16) {
+      return candidate;
+    }
+  }
+  return addDays(fromStartDate, 29);
+}
+
+export function isValidDateKey(val: unknown): val is string {
+  return typeof val === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(val);
+}
+
+/**
+ * Extracts explicit cycle cutoff dates set by the user (from saved bills or readings marked as cutoff).
+ * Bills take precedence if a reading cutoff is within ±5 days of a bill's cutoffDate.
+ */
+export function collectExplicitCutoffs(
+  bills: MonthlyBill[],
+  readings: MeterReading[]
+): ExplicitCutoffInput[] {
+  const billCutoffs: ExplicitCutoffInput[] = [];
+  for (const b of bills) {
+    if (isValidDateKey(b.cutoffDate)) {
+      billCutoffs.push({
+        cutoffDate: b.cutoffDate,
+        periodKey: b.periodKey,
+        startDate: isValidDateKey(b.startDate) ? b.startDate : undefined,
+        source: 'bill',
+      });
+    }
+  }
+
+  // Deduplicate bills by exact cutoffDate (keep first/latest)
+  const byDate = new Map<string, ExplicitCutoffInput>();
+  for (const bc of billCutoffs) {
+    byDate.set(bc.cutoffDate, bc);
+  }
+
+  for (const r of readings) {
+    if (!r.isCutoff || !isValidDateKey(r.date)) continue;
+    // Skip if a bill already covers a cutoff within ±5 days
+    const hasNearbyBill = billCutoffs.some(
+      (bc) => Math.abs(diffDaysInclusive(bc.cutoffDate, r.date) - 1) <= 5
+    );
+    if (!hasNearbyBill && !byDate.has(r.date)) {
+      byDate.set(r.date, {
+        cutoffDate: r.date,
+        source: 'reading',
+      });
+    }
+  }
+
+  return Array.from(byDate.values()).sort((a, b) => a.cutoffDate.localeCompare(b.cutoffDate));
 }
 
 export function getTodayLocalKey(now: Date = new Date()): string {
@@ -78,6 +196,7 @@ export function getPeriodInfoByKey(periodKey: string, cutoffDay?: number): Billi
       startDate: `${yearStr}-${monthStr}-01`,
       endDate: `${yearStr}-${monthStr}-${String(daysInMonth).padStart(2, '0')}`,
       totalDays: daysInMonth,
+      cutoffSource: 'fallback',
     };
   }
 
@@ -112,6 +231,7 @@ export function getPeriodInfoByKey(periodKey: string, cutoffDay?: number): Billi
     startDate: startDateStr,
     endDate: endDateStr,
     totalDays,
+    cutoffSource: 'fallback',
   };
 }
 
@@ -336,30 +456,274 @@ export interface MonthBucket {
   periodInfo: BillingPeriodInfo;
 }
 
+const MAX_OPEN_CYCLE_DAYS = 45;
+
+/**
+ * Infers the start date of a cycle closing on `cutoffDate`, chained from the latest earlier
+ * explicit cutoff (if any) or falling back to `fallbackCutoffDay` / one month prior.
+ */
+export function inferCycleStartDateForCutoff(
+  cutoffDate: string,
+  explicitCutoffs: ExplicitCutoffInput[],
+  fallbackCutoffDay?: number,
+  excludeCutoffDate?: string
+): string {
+  const earlier = explicitCutoffs
+    .filter((c) => c.cutoffDate < cutoffDate && c.cutoffDate !== excludeCutoffDate)
+    .sort((a, b) => b.cutoffDate.localeCompare(a.cutoffDate));
+
+  if (earlier.length > 0) {
+    return addDays(earlier[0].cutoffDate, 1);
+  }
+
+  if (fallbackCutoffDay && fallbackCutoffDay >= 1 && fallbackCutoffDay <= 31) {
+    return addDays(findPrevFallbackCutoff(cutoffDate, fallbackCutoffDay), 1);
+  }
+
+  return addDays(shiftMonthsSameDay(cutoffDate, -1), 1);
+}
+
+/**
+ * Builds a non-overlapping chronological timeline of billing cycles from user-defined
+ * explicit cutoffs, keeping the active post-cutoff cycle OPEN until the user declares
+ * its cutoff date (using global `fallbackCutoffDay` only as an exception/reference).
+ */
+export function buildCycleTimeline(
+  explicitCutoffs: ExplicitCutoffInput[],
+  fallbackCutoffDay?: number,
+  maxDateStr?: string,
+  todayStr?: string
+): BillingPeriodInfo[] {
+  if (explicitCutoffs.length === 0) return [];
+
+  const sorted = [...explicitCutoffs].sort((a, b) => a.cutoffDate.localeCompare(b.cutoffDate));
+  const timeline: BillingPeriodInfo[] = [];
+  const usedKeys = new Set<string>();
+
+  const makeUniqueKey = (preferredKey: string, fallbackKey: string): string => {
+    if (!usedKeys.has(preferredKey)) {
+      usedKeys.add(preferredKey);
+      return preferredKey;
+    }
+    if (!usedKeys.has(fallbackKey)) {
+      usedKeys.add(fallbackKey);
+      return fallbackKey;
+    }
+    let idx = 2;
+    while (usedKeys.has(`${fallbackKey}-${idx}`)) idx++;
+    const finalKey = `${fallbackKey}-${idx}`;
+    usedKeys.add(finalKey);
+    return finalKey;
+  };
+
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i];
+    let startDate: string;
+
+    if (item.startDate && item.startDate <= item.cutoffDate) {
+      startDate = item.startDate;
+    } else if (i > 0) {
+      startDate = addDays(sorted[i - 1].cutoffDate, 1);
+    } else if (fallbackCutoffDay && fallbackCutoffDay >= 1 && fallbackCutoffDay <= 31) {
+      startDate = addDays(findPrevFallbackCutoff(item.cutoffDate, fallbackCutoffDay), 1);
+    } else {
+      startDate = addDays(shiftMonthsSameDay(item.cutoffDate, -1), 1);
+    }
+
+    if (startDate > item.cutoffDate) {
+      startDate = item.cutoffDate;
+    }
+
+    const baseYm = (item.periodKey && /^\d{4}-\d{2}$/.test(item.periodKey))
+      ? item.periodKey
+      : item.cutoffDate.slice(0, 7);
+    const key = makeUniqueKey(baseYm, item.cutoffDate);
+    const ymForLabel = baseYm;
+    const name = getMonthName(ymForLabel);
+    const label = `${name} ${ymForLabel.slice(0, 4)}`;
+
+    timeline.push({
+      key,
+      name,
+      label,
+      startDate,
+      endDate: item.cutoffDate,
+      totalDays: Math.max(1, diffDaysInclusive(startDate, item.cutoffDate)),
+      cutoffSource: 'explicit',
+      isOpen: false,
+    });
+  }
+
+  // Build open/post-cutoff cycles after the latest explicit cutoff
+  const lastExplicit = sorted[sorted.length - 1];
+  let curStart = addDays(lastExplicit.cutoffDate, 1);
+  let prevEnd = lastExplicit.cutoffDate;
+
+  const estimateNextEnd = (start: string, lastEnd: string): string => {
+    if (fallbackCutoffDay && fallbackCutoffDay >= 1 && fallbackCutoffDay <= 31) {
+      return findNextFallbackCutoff(start, fallbackCutoffDay);
+    }
+    const sameDayNext = shiftMonthsSameDay(lastEnd, 1);
+    return sameDayNext >= start ? sameDayNext : addDays(start, 29);
+  };
+
+  const horizon =
+    maxDateStr && todayStr
+      ? maxDateStr > todayStr
+        ? maxDateStr
+        : todayStr
+      : maxDateStr || todayStr || curStart;
+
+  if (horizon >= curStart) {
+    // Runaway guard: if >45 days passed without any cutoff declared, split historical months via fallback
+    let safetyCounter = 0;
+    while (diffDaysInclusive(curStart, horizon) > MAX_OPEN_CYCLE_DAYS && safetyCounter < 48) {
+      safetyCounter++;
+      const estEnd = estimateNextEnd(curStart, prevEnd);
+      const clampedEnd = estEnd >= curStart ? estEnd : addDays(curStart, 29);
+      let ym = clampedEnd.slice(0, 7);
+      if (usedKeys.has(ym)) ym = advanceYearMonth(ym, 1);
+      const key = makeUniqueKey(ym, clampedEnd);
+      const name = getMonthName(ym);
+      timeline.push({
+        key,
+        name,
+        label: `${name} ${ym.slice(0, 4)}`,
+        startDate: curStart,
+        endDate: clampedEnd,
+        totalDays: Math.max(1, diffDaysInclusive(curStart, clampedEnd)),
+        cutoffSource: 'fallback',
+        isOpen: false,
+      });
+      prevEnd = clampedEnd;
+      curStart = addDays(clampedEnd, 1);
+    }
+
+    // Current OPEN cycle — stays open until the user explicitly records a cutoff!
+    const estEnd = estimateNextEnd(curStart, prevEnd);
+    const isOverdueCutoff = Boolean(
+      (todayStr && todayStr > estEnd) || (maxDateStr && maxDateStr > estEnd)
+    );
+    const effectiveEnd = maxDateStr && maxDateStr > estEnd ? maxDateStr : estEnd;
+    let ym = estEnd.slice(0, 7);
+    if (usedKeys.has(ym)) ym = advanceYearMonth(ym, 1);
+    const key = makeUniqueKey(ym, effectiveEnd);
+    const name = getMonthName(ym);
+
+    timeline.push({
+      key,
+      name,
+      label: `${name} ${ym.slice(0, 4)}`,
+      startDate: curStart,
+      endDate: effectiveEnd,
+      totalDays: Math.max(1, diffDaysInclusive(curStart, effectiveEnd)),
+      cutoffSource: 'open',
+      isOpen: true,
+      isOverdueCutoff,
+      estimatedEndDate: estEnd,
+    });
+  }
+
+  return timeline;
+}
+
+/**
+ * Resolves the billing cycle for any specific date using the variable-cutoff timeline
+ * when available, falling back to `fallbackCutoffDay` only for pre-history or when no
+ * explicit cutoffs exist.
+ */
+export function resolvePeriodForDate(
+  dateStr: string,
+  timeline: BillingPeriodInfo[],
+  fallbackCutoffDay?: number
+): BillingPeriodInfo {
+  if (timeline.length > 0) {
+    for (const cycle of timeline) {
+      if (dateStr >= cycle.startDate && dateStr <= cycle.endDate) {
+        return cycle;
+      }
+    }
+
+    // Pre-history before the first explicit cycle: use fallback and clamp endDate so there is zero overlap
+    const first = timeline[0];
+    if (dateStr < first.startDate) {
+      const info = getBillingPeriodInfo(dateStr, fallbackCutoffDay);
+      const maxEnd = addDays(first.startDate, -1);
+      if (info.endDate > maxEnd) {
+        const clampedEnd = maxEnd >= info.startDate ? maxEnd : info.startDate;
+        return {
+          ...info,
+          endDate: clampedEnd,
+          totalDays: Math.max(1, diffDaysInclusive(info.startDate, clampedEnd)),
+        };
+      }
+      return info;
+    }
+  }
+
+  return getBillingPeriodInfo(dateStr, fallbackCutoffDay);
+}
+
+/**
+ * Computes measured kWh and covered days for any custom [startDate, endDate] range
+ * from the canonical interpolated daily series (used live inside AddBillModal).
+ */
+export function computeCycleKwhForDateRange(
+  canonicalSeries: DailyDataPoint[],
+  startDate: string,
+  endDate: string
+): { totalKwh: number; daysCount: number } {
+  let sum = 0;
+  let count = 0;
+  for (const p of canonicalSeries) {
+    if (p.date >= startDate && p.date <= endDate) {
+      sum += p.consumption;
+      count += 1;
+    }
+  }
+  return {
+    totalKwh: Number(sum.toFixed(2)),
+    daysCount: count,
+  };
+}
+
 export function groupSeriesByPeriod(
   series: DailyDataPoint[],
-  cutoffDay?: number
+  cutoffDay?: number,
+  explicitCutoffs: ExplicitCutoffInput[] = [],
+  todayStr?: string
 ): MonthBucket[] {
-  const map = new Map<string, DailyDataPoint[]>();
+  const latestSeriesDate = series.length > 0 ? series[series.length - 1].date : undefined;
+  const timeline =
+    explicitCutoffs.length > 0
+      ? buildCycleTimeline(explicitCutoffs, cutoffDay, latestSeriesDate, todayStr)
+      : [];
+
+  const map = new Map<string, { info: BillingPeriodInfo; points: DailyDataPoint[] }>();
+
   for (const p of series) {
-    const periodInfo = getBillingPeriodInfo(p.date, cutoffDay);
+    const periodInfo = resolvePeriodForDate(p.date, timeline, cutoffDay);
     const mKey = periodInfo.key;
-    if (!map.has(mKey)) map.set(mKey, []);
-    map.get(mKey)!.push(p);
+    if (!map.has(mKey)) {
+      map.set(mKey, { info: periodInfo, points: [] });
+    }
+    map.get(mKey)!.points.push(p);
   }
-  const keys = Array.from(map.keys()).sort((a, b) => b.localeCompare(a));
-  return keys.map((key) => {
-    const points = map.get(key)!;
-    const periodInfo = getPeriodInfoByKey(key, cutoffDay);
-    return {
-      key,
-      name: periodInfo.name,
-      label: periodInfo.label,
-      summary: calculateSummary(points),
-      points,
-      periodInfo,
-    };
+
+  const entries = Array.from(map.values()).sort((a, b) => {
+    const endCmp = b.info.endDate.localeCompare(a.info.endDate);
+    if (endCmp !== 0) return endCmp;
+    return b.info.key.localeCompare(a.info.key);
   });
+
+  return entries.map(({ info, points }) => ({
+    key: info.key,
+    name: info.name,
+    label: info.label,
+    summary: calculateSummary(points),
+    points,
+    periodInfo: info,
+  }));
 }
 
 export function calculateCycleProjection(
@@ -372,6 +736,7 @@ export function calculateCycleProjection(
   const latestPoint = activeCycle.points[activeCycle.points.length - 1];
   const periodInfo = activeCycle.periodInfo;
   const daysTotal = periodInfo.totalDays;
+  const isOverdueCutoff = Boolean(periodInfo.isOverdueCutoff);
 
   const latestD = parseDate(latestPoint.date);
   const startD = parseDate(periodInfo.startDate);
@@ -386,13 +751,17 @@ export function calculateCycleProjection(
   const daysObserved = Math.max(1, activeCycle.points.length);
   const currentKwh = activeCycle.summary.totalKwh;
   const dailyAvg = currentKwh / daysObserved;
-  const daysRemaining = Math.max(0, daysTotal - daysElapsed);
+  const daysRemaining = isOverdueCutoff ? 0 : Math.max(0, daysTotal - daysElapsed);
 
   // If we measured from near the start of the cycle, project current + remaining.
   // If we started mid-cycle, project full-cycle equivalent (dailyAvg * daysTotal)
   // since the meter also ran during the unmeasured start days.
   const startedMidCycle = daysElapsed - daysObserved > 2;
-  const projectedTotal = startedMidCycle
+  const projectedTotal = isOverdueCutoff
+    ? startedMidCycle
+      ? dailyAvg * daysElapsed
+      : currentKwh
+    : startedMidCycle
     ? dailyAvg * daysTotal
     : currentKwh + dailyAvg * daysRemaining;
 
@@ -521,5 +890,10 @@ export function calculateCycleProjection(
     costModelDescription: costModel.description,
     costModelConfidence: costModel.confidence,
     isCalibrated: costModel.mode !== 'tariff',
+    cutoffSource: periodInfo.cutoffSource,
+    isOpenCycle: Boolean(periodInfo.isOpen),
+    isOverdueCutoff,
+    periodStartDate: periodInfo.startDate,
+    periodEndDate: periodInfo.endDate,
   };
 }

@@ -9,24 +9,37 @@ import {
   Check,
   AlertCircle,
   ShieldCheck,
+  Share2,
+  Undo2,
+  CalendarCheck2,
 } from 'lucide-react';
-import type { ProcessedReading, AppSettings, MeterReading } from '../types';
+import type {
+  ProcessedReading,
+  AppSettings,
+  MeterReading,
+  BillingPeriodInfo,
+  StorageProtectionStatus,
+} from '../types';
 import {
   formatCurrency,
+  formatShortDate,
   getDayOfWeekName,
-  getBillingPeriodInfo,
-  getPeriodInfoByKey,
 } from '../utils/calculations';
+import type { JsonImportReport } from '../hooks/useMeterData';
 
 interface HistoryViewProps {
   processedReadings: ProcessedReading[];
   settings: AppSettings;
   effectiveRate: number;
+  getPeriodForDate: (dateStr: string) => BillingPeriodInfo;
+  storageProtection: StorageProtectionStatus;
   onEditReading: (reading: MeterReading) => void;
   onDeleteReading: (id: string) => void;
   onExportExcel: () => void;
   onExportJson: () => void;
-  onImportJson: (jsonString: string) => boolean;
+  onShareBackup: () => Promise<'shared' | 'downloaded' | 'cancelled'>;
+  onImportJsonFiles: (jsonStrings: string[]) => Promise<JsonImportReport>;
+  onUndoLastImport: () => Promise<boolean>;
   onImportExcel: (file: File) => Promise<{ success: boolean; message: string }>;
 }
 
@@ -34,120 +47,198 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
   processedReadings,
   settings,
   effectiveRate,
+  getPeriodForDate,
+  storageProtection,
   onEditReading,
   onDeleteReading,
   onExportExcel,
   onExportJson,
-  onImportJson,
+  onShareBackup,
+  onImportJsonFiles,
+  onUndoLastImport,
   onImportExcel,
 }) => {
   const [deleteConfirmId, setDeleteConfirmId] = useState<string | null>(null);
-  const [importNotice, setImportNotice] = useState<{ text: string; error?: boolean } | null>(null);
+  const [importNotice, setImportNotice] = useState<{
+    text: string;
+    error?: boolean;
+    details?: string[];
+  } | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const reversedReadings = [...processedReadings].reverse();
 
-  const grouped = reversedReadings.reduce((acc, curr) => {
-    const periodKey = getBillingPeriodInfo(curr.date, settings.billingCutoffDay).key;
-    if (!acc[periodKey]) acc[periodKey] = [];
-    acc[periodKey].push(curr);
-    return acc;
-  }, {} as Record<string, ProcessedReading[]>);
+  const groupedEntries: { periodInfo: BillingPeriodInfo; items: ProcessedReading[] }[] = [];
+  const groupMap = new Map<string, { periodInfo: BillingPeriodInfo; items: ProcessedReading[] }>();
+
+  for (const curr of reversedReadings) {
+    const periodInfo = getPeriodForDate(curr.date);
+    let entry = groupMap.get(periodInfo.key);
+    if (!entry) {
+      entry = { periodInfo, items: [] };
+      groupMap.set(periodInfo.key, entry);
+      groupedEntries.push(entry);
+    }
+    entry.items.push(curr);
+  }
 
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const files = Array.from(e.target.files || []);
+    if (files.length === 0) return;
 
-    const fileName = file.name.toLowerCase();
+    const jsonFiles = files.filter((f) => f.name.toLowerCase().endsWith('.json'));
+    const excelFiles = files.filter((f) => {
+      const n = f.name.toLowerCase();
+      return n.endsWith('.xlsx') || n.endsWith('.xls') || n.endsWith('.csv');
+    });
 
-    if (fileName.endsWith('.json')) {
-      const reader = new FileReader();
-      reader.onload = (event) => {
-        const content = event.target?.result as string;
-        const success = onImportJson(content);
-        if (success) {
-          setImportNotice({ text: 'Copia de seguridad restaurada correctamente' });
-        } else {
-          setImportNotice({ text: 'Este archivo de respaldo no tiene un formato válido', error: true });
-        }
-        setTimeout(() => setImportNotice(null), 4000);
-      };
-      reader.readAsText(file);
-    } else if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls') || fileName.endsWith('.csv')) {
-      const res = await onImportExcel(file);
+    if (jsonFiles.length > 0) {
+      const contents = await Promise.all(jsonFiles.map((f) => f.text()));
+      const report = await onImportJsonFiles(contents);
+      setImportNotice({
+        text: report.message,
+        error: !report.success,
+        details: report.rejectedAnomalies.map((a) => a.reason),
+      });
+      setTimeout(() => setImportNotice(null), 9000);
+    } else if (excelFiles.length > 0) {
+      const res = await onImportExcel(excelFiles[0]);
       setImportNotice({ text: res.message, error: !res.success });
-      setTimeout(() => setImportNotice(null), 4000);
+      setTimeout(() => setImportNotice(null), 5000);
     } else {
-      setImportNotice({ text: 'Formato no compatible. Sube un archivo Excel o respaldo.', error: true });
+      setImportNotice({
+        text: 'Formato no compatible. Sube uno o varios respaldos (.json) o un Excel.',
+        error: true,
+      });
       setTimeout(() => setImportNotice(null), 4000);
     }
 
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
+  const handleShareClick = async () => {
+    const result = await onShareBackup();
+    if (result === 'shared') {
+      setImportNotice({ text: 'Copia de seguridad compartida correctamente' });
+      setTimeout(() => setImportNotice(null), 4000);
+    } else if (result === 'downloaded') {
+      setImportNotice({ text: 'Respaldo descargado en tu dispositivo' });
+      setTimeout(() => setImportNotice(null), 4000);
+    }
+  };
+
+  const handleUndoClick = async () => {
+    const ok = await onUndoLastImport();
+    if (ok) {
+      setImportNotice({ text: 'Se restauró el estado anterior a la última importación' });
+      setTimeout(() => setImportNotice(null), 4500);
+    }
+  };
+
   return (
     <div className="space-y-6 pb-28 md:pb-12 max-w-4xl mx-auto">
-      {/* Action Toolbar (Mom-friendly wording) */}
-      <div className="flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 rounded-3xl p-4 sm:p-5 shadow-sm">
-        <div className="flex items-center gap-2.5 flex-wrap">
-          <span className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
-            {processedReadings.length}{' '}
-            {processedReadings.length === 1 ? 'lectura anotada' : 'lecturas anotadas'}
-          </span>
-          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1 rounded-xl">
-            <ShieldCheck size={13} />
-            Guardado en el celular
-          </span>
+      {/* Action Toolbar (Mom-friendly wording + Multi-file non-destructive merge) */}
+      <div className="bg-white dark:bg-slate-900/90 border border-slate-200/80 dark:border-slate-800/80 rounded-3xl p-4 sm:p-5 shadow-sm space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            <span className="text-sm sm:text-base font-bold text-slate-900 dark:text-slate-100">
+              {processedReadings.length}{' '}
+              {processedReadings.length === 1 ? 'lectura anotada' : 'lecturas anotadas'}
+            </span>
+            <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-950/60 px-2.5 py-1 rounded-xl">
+              <ShieldCheck size={13} />
+              {storageProtection.isPersisted ? 'Almacenamiento protegido' : 'Copia triple local'}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              type="file"
+              ref={fileInputRef}
+              onChange={handleFileUpload}
+              accept=".xlsx,.xls,.csv,.json"
+              multiple
+              className="hidden"
+            />
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              title="Fusionar desde Excel o uno/varios respaldos sin perder datos"
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors text-xs font-bold"
+            >
+              <Upload size={16} strokeWidth={2.2} />
+              <span>Importar / Fusionar</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleShareClick}
+              title="Enviar copia de seguridad por WhatsApp o compartir"
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-colors text-xs font-bold"
+            >
+              <Share2 size={16} strokeWidth={2.2} />
+              <span>Enviar copia</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onExportJson}
+              title="Descargar archivo de copia de seguridad completo (.json)"
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors text-xs font-bold"
+            >
+              <Download size={16} strokeWidth={2.2} />
+              <span>Respaldo</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onExportExcel}
+              title="Descargar tabla en Excel (lecturas y facturas)"
+              className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors text-xs font-bold"
+            >
+              <FileSpreadsheet size={16} strokeWidth={2.2} />
+              <span>Excel</span>
+            </button>
+          </div>
         </div>
 
-        <div className="flex items-center gap-2">
-          <input
-            type="file"
-            ref={fileInputRef}
-            onChange={handleFileUpload}
-            accept=".xlsx,.xls,.csv,.json"
-            className="hidden"
-          />
-
-          <button
-            onClick={() => fileInputRef.current?.click()}
-            title="Cargar desde Excel o copia de seguridad"
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 hover:bg-sky-100 dark:hover:bg-sky-900/60 transition-colors text-xs font-bold"
-          >
-            <Upload size={16} strokeWidth={2.2} />
-            <span>Importar</span>
-          </button>
-
-          <button
-            onClick={onExportExcel}
-            title="Descargar tabla en Excel (lecturas y facturas)"
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-900/60 transition-colors text-xs font-bold"
-          >
-            <FileSpreadsheet size={16} strokeWidth={2.2} />
-            <span>Excel</span>
-          </button>
-
-          <button
-            onClick={onExportJson}
-            title="Guardar copia de seguridad completa (lecturas, facturas y ajustes)"
-            className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-200 dark:hover:bg-slate-700 transition-colors text-xs font-bold"
-          >
-            <Download size={16} strokeWidth={2.2} />
-            <span>Respaldo</span>
-          </button>
-        </div>
+        {storageProtection.canUndoLastImport && (
+          <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 text-xs">
+            <span className="text-slate-500 dark:text-slate-400">
+              Guardamos una copia automática antes de tu última importación.
+            </span>
+            <button
+              type="button"
+              onClick={handleUndoClick}
+              className="inline-flex items-center gap-1 font-bold text-sky-600 dark:text-sky-400 hover:underline shrink-0"
+            >
+              <Undo2 size={14} />
+              <span>Deshacer importación</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {importNotice && (
         <div
-          className={`flex items-center gap-2 text-xs sm:text-sm font-semibold p-4 rounded-2xl border ${
+          className={`space-y-2 text-xs sm:text-sm font-semibold p-4 rounded-2xl border ${
             importNotice.error
               ? 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
               : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
           }`}
         >
-          {importNotice.error ? <AlertCircle size={17} /> : <Check size={17} />}
-          <span>{importNotice.text}</span>
+          <div className="flex items-center gap-2">
+            {importNotice.error ? <AlertCircle size={17} /> : <Check size={17} />}
+            <span>{importNotice.text}</span>
+          </div>
+          {importNotice.details && importNotice.details.length > 0 && (
+            <ul className="list-disc pl-6 text-xs font-normal space-y-0.5 opacity-90">
+              {importNotice.details.map((d, i) => (
+                <li key={i}>{d}</li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
 
@@ -158,20 +249,42 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
             Todavía no hay lecturas anotadas
           </div>
           <div className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto leading-relaxed">
-            Toca el botón <strong>"+ Anotar lectura"</strong> para escribir lo que marca tu medidor o importa tu archivo de Excel.
+            Toca el botón <strong>"+ Anotar lectura"</strong> para escribir lo que marca tu medidor o importa tus archivos de respaldo.
           </div>
         </div>
       )}
 
-      {/* Grouped Month List */}
-      {Object.entries(grouped).map(([monthKey, items]) => {
-        const periodInfo = getPeriodInfoByKey(monthKey, settings.billingCutoffDay);
+      {/* Grouped Month / Billing Cycle List */}
+      {groupedEntries.map(({ periodInfo, items }) => {
+        const badgeLabel =
+          periodInfo.cutoffSource === 'explicit'
+            ? 'Corte exacto'
+            : periodInfo.cutoffSource === 'open'
+            ? 'Ciclo abierto'
+            : 'Referencia';
+
         return (
-          <div key={monthKey} className="space-y-3">
-            <div className="flex items-center justify-between px-2">
-              <h3 className="text-sm font-bold tracking-tight text-slate-600 dark:text-slate-400 uppercase">
-                {periodInfo.label}
-              </h3>
+          <div key={periodInfo.key} className="space-y-3">
+            <div className="flex items-center justify-between gap-2 px-2 flex-wrap">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h3 className="text-sm font-bold tracking-tight text-slate-600 dark:text-slate-400 uppercase">
+                  {periodInfo.label}
+                </h3>
+                <span className="text-[11px] font-semibold text-slate-400">
+                  {formatShortDate(periodInfo.startDate)} – {formatShortDate(periodInfo.endDate)}
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-lg ${
+                    periodInfo.cutoffSource === 'explicit'
+                      ? 'bg-emerald-500/15 text-emerald-600 dark:text-emerald-400'
+                      : periodInfo.cutoffSource === 'open'
+                      ? 'bg-sky-500/15 text-sky-600 dark:text-sky-400'
+                      : 'bg-slate-200/70 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                  }`}
+                >
+                  {badgeLabel}
+                </span>
+              </div>
               <span className="text-xs font-semibold text-slate-400">
                 {items.length} {items.length === 1 ? 'lectura' : 'lecturas'}
               </span>
@@ -200,11 +313,17 @@ export const HistoryView: React.FC<HistoryViewProps> = ({
                       </div>
 
                       <div className="min-w-0">
-                        <div className="flex items-baseline gap-1.5">
+                        <div className="flex items-baseline gap-1.5 flex-wrap">
                           <span className="text-base sm:text-lg font-extrabold text-slate-900 dark:text-slate-100">
                             {item.value.toFixed(2)}
                           </span>
                           <span className="text-xs font-semibold text-slate-400">kWh</span>
+                          {item.isCutoff && (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
+                              <CalendarCheck2 size={11} />
+                              Corte
+                            </span>
+                          )}
                         </div>
                         <div className="text-xs text-slate-500 dark:text-slate-400 flex items-center gap-2 truncate mt-0.5">
                           {item.time && (

@@ -4,6 +4,7 @@ export interface MeterReading {
   time?: string; // HH:mm
   value: number; // Cumulative kWh
   note?: string;
+  isCutoff?: boolean; // Marca opcional de que ese día hicieron corte del medidor
 }
 
 export interface ProcessedReading extends MeterReading {
@@ -27,18 +28,26 @@ export interface DailyDataPoint {
 export type TargetNature = 'ceiling' | 'floor' | 'target';
 export type TargetUnit = 'kwh' | 'currency';
 
+export type CutoffSource = 'explicit' | 'open' | 'fallback';
+
 export interface BillingPeriodInfo {
-  key: string;       // 'YYYY-MM' representativo del ciclo
-  name: string;      // Nombre del mes de cierre (ej. 'Octubre')
-  label: string;     // 'Octubre 2026'
-  startDate: string; // '2026-09-26'
-  endDate: string;   // '2026-10-25'
-  totalDays: number; // Duración total del ciclo (ej. 30 días)
+  key: string;             // 'YYYY-MM' representativo del ciclo
+  name: string;            // Nombre del mes de cierre (ej. 'Octubre')
+  label: string;           // 'Octubre 2026'
+  startDate: string;       // '2026-09-26'
+  endDate: string;         // '2026-10-25'
+  totalDays: number;       // Duración total del ciclo (ej. 30 días)
+  cutoffSource: CutoffSource;
+  isOpen?: boolean;        // True cuando el ciclo actual aún no tiene fecha de corte fijada
+  isOverdueCutoff?: boolean; // True cuando el ciclo abierto ya pasó la fecha estimada de corte
+  estimatedEndDate?: string; // Fecha de cierre estimada para proyección del ciclo abierto
 }
 
 export interface MonthlyBill {
   id: string;
   periodKey: string;     // 'YYYY-MM' (ciclo al que corresponde)
+  cutoffDate?: string;   // Fecha real de corte del ciclo YYYY-MM-DD (inclusiva)
+  startDate?: string;    // Fecha opcional de inicio del ciclo YYYY-MM-DD (por defecto día siguiente al corte anterior)
   totalAmount: number;   // Valor total del recibo en pesos ($)
   billedKwh?: number;    // kWh que cobró la empresa en el recibo (opcional)
   fixedCharges?: number; // Cargos fijos / aseo / alumbrado (opcional)
@@ -131,6 +140,27 @@ export interface CycleProjection {
   costModelDescription: string;
   costModelConfidence: 'low' | 'medium' | 'high';
   isCalibrated: boolean;
+  cutoffSource: CutoffSource;
+  isOpenCycle: boolean;
+  isOverdueCutoff: boolean;
+  periodStartDate: string;
+  periodEndDate: string;
+}
+
+export interface BackupMeta {
+  lastBackupAt: string | null;
+  changesSinceBackup: number;
+  backupReminderDismissedUntil: string | null;
+}
+
+export interface StorageProtectionStatus {
+  isPersisted: boolean | null;
+  lastBackupAt: string | null;
+  changesSinceBackup: number;
+  shouldRemindBackup: boolean;
+  canUndoLastImport: boolean;
+  recoveredFromMirror: boolean;
+  storageUsageKb?: number;
 }
 
 export interface InsightItem {

@@ -1,4 +1,5 @@
-const CACHE_NAME = 'luz-kwh-v2';
+const CACHE_NAME = 'luz-kwh-v3';
+const PROTECTED_DATA_CACHE = 'coge-aire-data-backup-v1';
 const ASSETS_TO_CACHE = [
   '/',
   '/index.html',
@@ -21,7 +22,8 @@ self.addEventListener('activate', (event) => {
     caches.keys().then((keys) =>
       Promise.all(
         keys.map((key) => {
-          if (key !== CACHE_NAME) {
+          // NEVER delete the user's offline data mirror cache!
+          if (key !== CACHE_NAME && key !== PROTECTED_DATA_CACHE) {
             return caches.delete(key);
           }
         })

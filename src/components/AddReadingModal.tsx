@@ -1,8 +1,9 @@
-import { useState } from 'react';
-import { X, Check, Zap, Clock, Calendar, AlertTriangle } from 'lucide-react';
+import { useState, useMemo } from 'react';
+import { X, Check, Zap, Clock, Calendar, AlertTriangle, CalendarCheck2, Receipt } from 'lucide-react';
 import type { MeterReading, ProcessedReading, AppSettings } from '../types';
 import {
   formatCurrency,
+  formatShortDate,
   getTodayLocalKey,
   getYesterdayLocalKey,
   parseDate,
@@ -11,8 +12,16 @@ import {
 interface AddReadingModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSave: (data: { date: string; value: number; time?: string; note?: string }) => void;
+  onSave: (data: {
+    date: string;
+    value: number;
+    time?: string;
+    note?: string;
+    isCutoff?: boolean;
+  }) => void;
+  onSwitchToAddBill?: (suggestedCutoffDate: string) => void;
   initialReading?: MeterReading | null;
+  allReadings: MeterReading[];
   latestProcessed: ProcessedReading | null;
   typicalDailyAvg?: number;
   effectiveRate: number;
@@ -35,7 +44,9 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
   isOpen,
   onClose,
   onSave,
+  onSwitchToAddBill,
   initialReading,
+  allReadings,
   latestProcessed,
   typicalDailyAvg = 0,
   effectiveRate,
@@ -52,23 +63,45 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
     initialReading ? initialReading.value.toString() : ''
   );
   const [note, setNote] = useState(() => initialReading?.note || '');
+  const [isCutoff, setIsCutoff] = useState(() => Boolean(initialReading?.isCutoff));
   const [error, setError] = useState<string | null>(null);
+  const [suggestBillShortcut, setSuggestBillShortcut] = useState(false);
   const [confirmingAnomaly, setConfirmingAnomaly] = useState(false);
+
+  const { prevNeighbor, nextNeighbor } = useMemo(() => {
+    const others = allReadings
+      .filter((r) => r.id !== initialReading?.id && r.date !== date)
+      .sort((a, b) => a.date.localeCompare(b.date));
+
+    let prev: MeterReading | null = null;
+    let next: MeterReading | null = null;
+    for (const r of others) {
+      if (r.date < date) prev = r;
+      if (r.date > date && !next) {
+        next = r;
+        break;
+      }
+    }
+    return { prevNeighbor: prev, nextNeighbor: next };
+  }, [allReadings, initialReading?.id, date]);
 
   if (!isOpen) return null;
 
   const numValue = parseFloat(valueStr.replace(',', '.'));
   const isValidNum = !isNaN(numValue) && numValue > 0;
+  const looksLikeColombianBillThousands = /^\s*\d{2,3}\.\d{3}\s*$/.test(valueStr);
+
+  const referencePrev = prevNeighbor || (latestProcessed && date >= latestProcessed.date ? latestProcessed : null);
 
   let deltaPreview: number | null = null;
   let daysGap = 1;
   let dailyPreview: number | null = null;
   let estimatedCost: number | null = null;
 
-  if (isValidNum && latestProcessed && !initialReading && date >= latestProcessed.date) {
-    deltaPreview = Number((numValue - latestProcessed.value).toFixed(2));
-    if (date > latestProcessed.date) {
-      const diffMs = parseDate(date).getTime() - parseDate(latestProcessed.date).getTime();
+  if (isValidNum && referencePrev && date >= referencePrev.date) {
+    deltaPreview = Number((numValue - referencePrev.value).toFixed(2));
+    if (date > referencePrev.date) {
+      const diffMs = parseDate(date).getTime() - parseDate(referencePrev.date).getTime();
       daysGap = Math.max(1, Math.round(diffMs / (1000 * 60 * 60 * 24)));
     }
     dailyPreview = Number((deltaPreview / daysGap).toFixed(2));
@@ -81,10 +114,11 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
     dailyPreview !== null && deltaPreview !== null && deltaPreview > 0 && dailyPreview > anomalyThreshold;
 
   const handleAdjustValue = (amount: number) => {
-    const base = isValidNum ? numValue : latestProcessed ? latestProcessed.value : 0;
+    const base = isValidNum ? numValue : referencePrev ? referencePrev.value : 0;
     const newVal = Math.max(0, Number((base + amount).toFixed(2)));
     setValueStr(newVal.toString());
     setConfirmingAnomaly(false);
+    setSuggestBillShortcut(false);
     setError(null);
   };
 
@@ -98,14 +132,22 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
       setError('Escribe el número que marca el medidor');
       return;
     }
-    if (
-      latestProcessed &&
-      !initialReading &&
-      date >= latestProcessed.date &&
-      numValue < latestProcessed.value
-    ) {
+
+    // Chronological sequence guardrail (works for BOTH today AND past dates!)
+    if (prevNeighbor && numValue < prevNeighbor.value) {
+      setSuggestBillShortcut(true);
       setError(
-        `El número (${numValue}) es menor que tu última lectura (${latestProcessed.value}). Revisa si faltó un dígito.`
+        looksLikeColombianBillThousands
+          ? `Escribiste "${valueStr.trim()}" (${numValue}), menor que tu contador del ${formatShortDate(prevNeighbor.date)} (${prevNeighbor.value} kWh). ¿Querías anotar el valor de un recibo en pesos?`
+          : `El número (${numValue}) es menor que tu lectura del ${formatShortDate(prevNeighbor.date)} (${prevNeighbor.value} kWh). Revisa si faltó un dígito o si querías anotar un recibo.`
+      );
+      return;
+    }
+
+    if (nextNeighbor && numValue > nextNeighbor.value) {
+      setSuggestBillShortcut(false);
+      setError(
+        `El número (${numValue}) es mayor que tu lectura posterior del ${formatShortDate(nextNeighbor.date)} (${nextNeighbor.value} kWh). Revisa la fecha o el valor.`
       );
       return;
     }
@@ -120,6 +162,7 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
       value: Number(numValue.toFixed(2)),
       time: time.trim() || undefined,
       note: note.trim() || undefined,
+      isCutoff: isCutoff || undefined,
     });
     onClose();
   };
@@ -142,9 +185,10 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
               <h2 className="text-lg font-bold text-slate-900 dark:text-slate-100 leading-tight">
                 {initialReading ? 'Editar Lectura' : 'Anotar Lectura'}
               </h2>
-              {latestProcessed && !initialReading && (
+              {referencePrev && !initialReading && (
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Última lectura: <strong>{latestProcessed.value.toFixed(2)} kWh</strong>
+                  Lectura anterior ({formatShortDate(referencePrev.date)}):{' '}
+                  <strong>{referencePrev.value.toFixed(2)} kWh</strong>
                 </p>
               )}
             </div>
@@ -171,11 +215,12 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
               <input
                 type="text"
                 inputMode="decimal"
-                placeholder={latestProcessed ? (latestProcessed.value + 4.5).toFixed(1) : '0.00'}
+                placeholder={referencePrev ? (referencePrev.value + 4.5).toFixed(1) : '0.00'}
                 value={valueStr}
                 onChange={(e) => {
                   setValueStr(e.target.value);
                   setConfirmingAnomaly(false);
+                  setSuggestBillShortcut(false);
                   setError(null);
                 }}
                 autoFocus
@@ -247,7 +292,11 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setDate(todayKey)}
+                  onClick={() => {
+                    setDate(todayKey);
+                    setError(null);
+                    setSuggestBillShortcut(false);
+                  }}
                   className={`flex-1 py-2 rounded-xl text-xs font-bold border transition-all ${
                     date === todayKey
                       ? 'bg-sky-500/15 border-sky-500 text-sky-600 dark:text-sky-300'
@@ -258,7 +307,11 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={() => setDate(yesterdayKey)}
+                  onClick={() => {
+                    setDate(yesterdayKey);
+                    setError(null);
+                    setSuggestBillShortcut(false);
+                  }}
                   className={`flex-1 py-2 rounded-xl text-xs font-bold border transition-all ${
                     date === yesterdayKey
                       ? 'bg-sky-500/15 border-sky-500 text-sky-600 dark:text-sky-300'
@@ -280,7 +333,11 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
                   <input
                     type="date"
                     value={date}
-                    onChange={(e) => setDate(e.target.value)}
+                    onChange={(e) => {
+                      setDate(e.target.value);
+                      setError(null);
+                      setSuggestBillShortcut(false);
+                    }}
                     className="w-full bg-transparent text-sm font-medium text-slate-900 dark:text-slate-100 focus:outline-none"
                   />
                 </div>
@@ -302,6 +359,27 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
               </div>
             </div>
           </div>
+
+          {/* Optional Cutoff Day Marker */}
+          <label className="flex items-center justify-between gap-3 p-3.5 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/70 dark:border-emerald-900/50 cursor-pointer">
+            <div className="flex items-start gap-2.5">
+              <CalendarCheck2 size={18} className="text-emerald-600 dark:text-emerald-400 mt-0.5 shrink-0" />
+              <div>
+                <div className="text-xs sm:text-sm font-bold text-slate-800 dark:text-slate-100">
+                  Hoy fue día de corte del recibo
+                </div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Márcalo solo cuando Air-e cierre el ciclo para empezar el nuevo mes
+                </div>
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              checked={isCutoff}
+              onChange={(e) => setIsCutoff(e.target.checked)}
+              className="w-5 h-5 rounded-lg accent-emerald-500 cursor-pointer shrink-0"
+            />
+          </label>
 
           {/* Notes field + One-tap Quick Chips */}
           <div className="space-y-2">
@@ -336,8 +414,27 @@ export const AddReadingModal: React.FC<AddReadingModalProps> = ({
             />
           </div>
 
-          {/* Error notice */}
-          {error && <div className="text-xs sm:text-sm text-rose-500 font-semibold px-1">{error}</div>}
+          {/* Error notice + Bill Shortcut if it looks like a receipt amount */}
+          {error && (
+            <div className="p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800/70 space-y-2.5">
+              <div className="text-xs sm:text-sm text-rose-600 dark:text-rose-300 font-semibold leading-relaxed">
+                {error}
+              </div>
+              {suggestBillShortcut && onSwitchToAddBill && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onSwitchToAddBill(date);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold transition-colors"
+                >
+                  <Receipt size={14} />
+                  <span>Ir a Anotar Recibo de luz</span>
+                </button>
+              )}
+            </div>
+          )}
 
           {/* Submit Button */}
           <button
